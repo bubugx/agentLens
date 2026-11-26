@@ -4,7 +4,7 @@ import { ChevronRight } from "lucide-vue-next";
 import AgentIcon from "./AgentIcon.vue";
 import Badge from "./Badge.vue";
 import type { Agent } from "../lib/types";
-import { bytes, delta } from "../lib/types";
+import { bytes, delta, tokens } from "../lib/types";
 defineProps<{ agents: Agent[]; compact?: boolean }>();
 const emit = defineEmits<{ select: [id: string] }>();
 </script>
@@ -17,6 +17,7 @@ const emit = defineEmits<{ select: [id: string] }>();
           <th>{{ t("Status") }}</th>
           <th>{{ t("Storage") }}</th>
           <th>{{ t("Memory") }}</th>
+          <th v-if="!compact">{{ t("Tokens") }}</th>
           <th v-if="!compact">
             {{ t("Growth") }}
             <span class="muted">↗</span>
@@ -56,6 +57,13 @@ const emit = defineEmits<{ select: [id: string] }>();
           <td class="tabular">{{ bytes(agent.storage) }}</td>
           <td class="tabular secondary">
             {{ agent.processes ? bytes(agent.memory) : "—" }}
+          </td>
+          <td
+            v-if="!compact"
+            class="tabular secondary"
+            :title="agent.tokens?.supported ? undefined : t('Token usage not supported')"
+          >
+            {{ agent.tokens?.supported ? tokens(agent.tokens.total) : "—" }}
           </td>
           <td
             v-if="!compact"

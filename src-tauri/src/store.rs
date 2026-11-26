@@ -79,7 +79,105 @@ impl Store {
             "#,
         )
         .map_err(|e| e.to_string())?;
+        // Aggregate token counters only: no message content is ever stored.
+        conn.execute_batch(
+            r#"
+                CREATE TABLE IF NOT EXISTS session_usage (
+                    key TEXT PRIMARY KEY,
+                    path TEXT NOT NULL,
+                    agent TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    identity TEXT NOT NULL,
+                    byte_offset INTEGER NOT NULL,
+                    input INTEGER NOT NULL,
+                    output INTEGER NOT NULL,
+                    cache_read INTEGER NOT NULL,
+                    cache_write INTEGER NOT NULL,
+                    last_key INTEGER NOT NULL,
+                    last_input INTEGER NOT NULL,
+                    last_output INTEGER NOT NULL,
+                    last_cache_read INTEGER NOT NULL,
+                    last_cache_write INTEGER NOT NULL,
+                    updated INTEGER NOT NULL
+                );
+            "#,
+        )
+        .map_err(|e| e.to_string())?;
         Ok(Self { conn })
+    }
+    pub fn session_usage(&self) -> Result<Vec<crate::usage::SessionUsage>, String> {
+        let mut query = self
+            .conn
+            .prepare("SELECT * FROM session_usage")
+            .map_err(|e| e.to_string())?;
+        let usage = |r: &rusqlite::Row, i: usize| -> rusqlite::Result<TokenUsage> {
+            Ok(TokenUsage {
+                input: r.get(i)?,
+                output: r.get(i + 1)?,
+                cache_read: r.get(i + 2)?,
+                cache_write: r.get(i + 3)?,
+            })
+        };
+        let rows = query
+            .query_map([], |r| {
+                Ok(crate::usage::SessionUsage {
+                    key: r.get(0)?,
+                    path: r.get(1)?,
+                    agent: r.get(2)?,
+                    session_id: r.get(3)?,
+                    project: r.get(4)?,
+                    state: crate::usage::UsageState {
+                        identity: r.get(5)?,
+                        offset: r.get(6)?,
+                        usage: usage(r, 7)?,
+                        last_key: r.get::<_, i64>(11)? as u64,
+                        last: usage(r, 12)?,
+                    },
+                    updated: r.get(16)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+    pub fn save_session_usage(
+        &mut self,
+        rows: &[crate::usage::SessionUsage],
+    ) -> Result<(), String> {
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut insert = tx
+                .prepare(
+                    "INSERT OR REPLACE INTO session_usage VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                )
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (s, u, l) = (&row.state, &row.state.usage, &row.state.last);
+                insert
+                    .execute(params![
+                        row.key,
+                        row.path,
+                        row.agent,
+                        row.session_id,
+                        row.project,
+                        s.identity,
+                        s.offset,
+                        u.input,
+                        u.output,
+                        u.cache_read,
+                        u.cache_write,
+                        s.last_key as i64,
+                        l.input,
+                        l.output,
+                        l.cache_read,
+                        l.cache_write,
+                        row.updated
+                    ])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())
     }
     pub fn get<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
         self.conn
@@ -516,6 +614,50 @@ mod tests {
         assert!(points.len() <= 500);
         assert_eq!(points.last().unwrap().storage, 619);
         assert_eq!(points[points.len() - 6].storage, 614);
+    }
+    #[test]
+    fn session_usage_round_trips_without_content_columns() {
+        let temp = tempfile::tempdir().unwrap();
+        let row = crate::usage::SessionUsage {
+            key: "claude:a.jsonl".into(),
+            path: "/x/a.jsonl".into(),
+            agent: "claude".into(),
+            session_id: "a".into(),
+            project: "/repo".into(),
+            state: crate::usage::UsageState {
+                identity: "1:2:3".into(),
+                offset: 42,
+                usage: TokenUsage {
+                    input: 1,
+                    output: 2,
+                    cache_read: 3,
+                    cache_write: 4,
+                },
+                last_key: u64::MAX - 1,
+                last: TokenUsage {
+                    input: 5,
+                    ..Default::default()
+                },
+            },
+            updated: 9,
+        };
+        Store::open(temp.path())
+            .unwrap()
+            .save_session_usage(std::slice::from_ref(&row))
+            .unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        assert_eq!(store.session_usage().unwrap(), vec![row]);
+        let columns: Vec<String> = store
+            .conn
+            .prepare("SELECT name FROM pragma_table_info('session_usage')")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(!columns
+            .iter()
+            .any(|c| c.contains("data") || c.contains("content")));
     }
     #[test]
     fn newer_schema_is_preserved() {
