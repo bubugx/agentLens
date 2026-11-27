@@ -322,9 +322,10 @@ impl Engine {
             return Ok(view);
         }
         let current_processes = core.collect_processes(&view.processes);
-        let before_active: HashSet<_> = view.processes.iter().map(|p| p.agent.as_str()).collect();
-        let after_active: HashSet<_> = current_processes.iter().map(|p| p.agent.as_str()).collect();
-        if core.process_activity_initialized && before_active != after_active {
+        if core.process_activity_initialized
+            && process_analysis::running_agents(&view.processes)
+                != process_analysis::running_agents(&current_processes)
+        {
             self.request_scan();
         }
         for event in activity::process_events(
@@ -429,8 +430,9 @@ impl Engine {
             core.store.point(&p, core.settings.retention_days)?;
             view.history = core.store.history();
         }
+        let running = process_analysis::running_agents(&view.processes);
         for file in &mut view.files {
-            if file.eligible && view.processes.iter().any(|p| p.agent == file.agent) {
+            if file.eligible && running.contains(&file.agent) {
                 file.eligible = false;
                 file.reason = "Agent is running; retained".into();
                 if file.cleanup_status == "eligible" {
@@ -528,14 +530,7 @@ impl Engine {
                 discovery_warnings = warnings;
             }
         }
-        let active: HashSet<_> = self
-            .view
-            .read()
-            .unwrap()
-            .processes
-            .iter()
-            .map(|p| p.agent.clone())
-            .collect();
+        let active = process_analysis::running_agents(&self.view.read().unwrap().processes);
         let mut result = scan_parallel(&roots, &active, &mut stable, &policy, &progress);
         if auto_discover && !cancelled() {
             if let Some(home) = dirs::home_dir() {
@@ -570,14 +565,7 @@ impl Engine {
             .sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
         result.sessions.sort_by(|a, b| b.modified.cmp(&a.modified));
         apply_session_retention(&mut result.files, &policy);
-        let current_active: HashSet<_> = self
-            .view
-            .read()
-            .unwrap()
-            .processes
-            .iter()
-            .map(|p| p.agent.clone())
-            .collect();
+        let current_active = process_analysis::running_agents(&self.view.read().unwrap().processes);
         for file in &mut result.files {
             if file.eligible && current_active.contains(&file.agent) {
                 file.eligible = false;
@@ -1142,11 +1130,7 @@ fn prepare_plan(engine: &Engine, ids: Vec<String>) -> Result<CleanupPlan, String
     let mut core = engine.core.lock().unwrap();
     let mut items = vec![];
     let mut ancestors = HashMap::new();
-    let active: HashSet<_> = core
-        .collect_processes(&previous)
-        .iter()
-        .map(|p| p.agent.clone())
-        .collect();
+    let active = process_analysis::running_agents(&core.collect_processes(&previous));
     for id in ids.into_iter().collect::<HashSet<_>>() {
         let f = core.files.get(&id).ok_or("Candidate no longer available")?;
         if !f.eligible || active.contains(&f.agent) {
@@ -1215,11 +1199,7 @@ fn execute_plan_with(
         return Err("Cleanup plan expired. Review the files again.".into());
     }
     let previous = engine.view.read().unwrap().processes.clone();
-    let active: HashSet<_> = core
-        .collect_processes(&previous)
-        .iter()
-        .map(|p| p.agent.clone())
-        .collect();
+    let active = process_analysis::running_agents(&core.collect_processes(&previous));
     let mut result = ActionResult {
         succeeded: 0,
         bytes: 0,
