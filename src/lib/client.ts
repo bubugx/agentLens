@@ -10,6 +10,7 @@ import {
 } from "./demo-adoption";
 import type { ProcessCandidate, AdoptRequest, AdoptionPreview } from "./types";
 import { demoSnapshot } from "./demo";
+import { demoTrajectories, demoTrajectory } from "./demo-trajectory";
 import { orderProcessStops } from "./processes";
 import type {
   ActionResult,
@@ -20,6 +21,8 @@ import type {
   ScanProgress,
   Process,
   ProcessStopResult,
+  Trajectory,
+  TrajectorySummary,
 } from "./types";
 export const native = isTauri();
 let preview = native ? demoSnapshot() : restoreDemoAdoption(demoSnapshot());
@@ -296,6 +299,15 @@ export async function inventoryDetails(
     offset,
     limit: 50,
   };
+}
+
+export async function listTrajectories(): Promise<TrajectorySummary[]> {
+  return native ? invoke("list_trajectories") : demoTrajectories(preview.sessions);
+}
+export async function getTrajectory(sessionId: string): Promise<Trajectory> {
+  return native
+    ? invoke("get_trajectory", { sessionId })
+    : demoTrajectory(preview.sessions, sessionId);
 }
 
 export async function listProcessCandidates(): Promise<ProcessCandidate[]> {

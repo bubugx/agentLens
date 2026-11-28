@@ -13,6 +13,8 @@ import ThemeSettings from "./ThemeSettings.vue";
 import MonitoredDirectories from "./MonitoredDirectories.vue";
 import ActivityView from "./ActivityView.vue";
 import ProcessList from "./ProcessList.vue";
+import TrajectoryView from "./TrajectoryView.vue";
+import { traceable } from "../lib/trajectory";
 import { computed, ref } from "vue";
 import {
   Plus,
@@ -26,6 +28,7 @@ import {
   Sparkles,
   Terminal,
   TriangleAlert,
+  Workflow,
 } from "lucide-vue-next";
 import type { FileEntry, Page, Process, Settings, Snapshot } from "../lib/types";
 import { AGENT_META, bytes, relativeTime } from "../lib/types";
@@ -42,10 +45,12 @@ const props = defineProps<{
   selected: Set<string>;
   preview: boolean;
   processesRefreshing: boolean;
+  traceSession?: string | null;
 }>();
 const emit = defineEmits<{
   agent: [id: string];
   reveal: [path: string];
+  trace: [sessionId: string];
   add: [];
   adopt: [];
   navigate: [page: Page];
@@ -423,13 +428,24 @@ const sum = (key: "memory" | "cpu" | "reclaimable") =>
               <td class="tabular">{{ bytes(s.size) }}</td>
               <td class="secondary">{{ relativeTime(s.modified) }}</td>
               <td>
-                <button
-                  class="icon-button"
-                  :aria-label="t('Reveal session {0}', s.id)"
-                  @click="emit('reveal', s.path)"
-                >
-                  <ArrowUpRight :size="16" />
-                </button>
+                <div class="session-actions">
+                  <button
+                    v-if="traceable(s)"
+                    class="icon-button"
+                    :aria-label="t('View trace for session {0}', s.id)"
+                    :title="t('View trace')"
+                    @click="emit('trace', s.id)"
+                  >
+                    <Workflow :size="16" />
+                  </button>
+                  <button
+                    class="icon-button"
+                    :aria-label="t('Reveal session {0}', s.id)"
+                    @click="emit('reveal', s.path)"
+                  >
+                    <ArrowUpRight :size="16" />
+                  </button>
+                </div>
               </td>
             </tr>
           </tbody>
@@ -447,6 +463,14 @@ const sum = (key: "memory" | "cpu" | "reclaimable") =>
         <template #icon><Terminal :size="24" /></template>
       </EmptyState>
     </section>
+  </template>
+  <template v-else-if="page === 'Traces'">
+    <TrajectoryView
+      :data="data"
+      :query="query"
+      :initial="traceSession"
+      @reveal="emit('reveal', $event)"
+    />
   </template>
   <template v-else-if="page === 'Processes'">
     <PageHeading :title="t('Processes')">

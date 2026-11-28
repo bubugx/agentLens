@@ -8,6 +8,7 @@ mod inventory;
 mod model;
 use inventory::*;
 mod store;
+mod trajectory;
 use collector::*;
 use model::*;
 use notify::Watcher;
@@ -899,6 +900,95 @@ async fn resource_history(
     .await
     .map_err(|e| e.to_string())?
 }
+fn trajectory_identity(session: &Session) -> Option<String> {
+    let path = Path::new(&session.path);
+    let meta = fs::symlink_metadata(path).ok()?;
+    meta.is_file().then(|| fingerprint(path, &meta))
+}
+/// Traceable transcripts, one per session id (the most recently modified wins).
+fn trajectory_sessions(engine: &Engine) -> Vec<Session> {
+    let mut sessions: Vec<Session> = engine
+        .view
+        .read()
+        .map(|v| {
+            v.sessions
+                .iter()
+                .filter(|s| trajectory::traceable(s))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    sessions.sort_by(|a, b| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    let mut seen = HashSet::new();
+    sessions.retain(|s| seen.insert(s.id.clone()));
+    sessions
+}
+#[tauri::command]
+async fn list_trajectories(
+    engine: tauri::State<'_, Engine>,
+) -> Result<Vec<trajectory::TrajectorySummary>, String> {
+    let sessions = trajectory_sessions(&engine);
+    let path = engine.core.lock().unwrap().data_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut store = Store::open(&path)?;
+        let cached = store.trajectory_summaries();
+        store.prune_trajectories(&sessions.iter().map(|s| s.id.clone()).collect())?;
+        Ok(sessions
+            .iter()
+            .map(|s| {
+                let fresh = cached
+                    .get(&s.id)
+                    .filter(|(identity, _)| trajectory_identity(s).as_ref() == Some(identity));
+                let mut summary = trajectory::summary_for(s);
+                if let Some((_, c)) = fresh {
+                    summary = trajectory::TrajectorySummary {
+                        path: summary.path,
+                        size: summary.size,
+                        modified: summary.modified,
+                        project: summary.project,
+                        ..c.clone()
+                    };
+                }
+                summary
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn get_trajectory(
+    engine: tauri::State<'_, Engine>,
+    session_id: String,
+) -> Result<trajectory::Trajectory, String> {
+    if session_id.is_empty() || session_id.len() > 512 {
+        return Err("Invalid session".into());
+    }
+    // Only sessions already discovered by the scanner can be parsed; no caller-supplied paths.
+    let session = trajectory_sessions(&engine)
+        .into_iter()
+        .find(|s| s.id == session_id)
+        .ok_or("Session not found or trajectories are not supported for this Agent")?;
+    let path = engine.core.lock().unwrap().data_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let identity =
+            trajectory_identity(&session).ok_or("Session file is no longer available")?;
+        let mut store = Store::open(&path)?;
+        if let Some(mut cached) = store.trajectory(&session.id, &identity)? {
+            cached.summary.path = session.path.clone();
+            return Ok(cached);
+        }
+        let parsed = trajectory::parse(&session)?;
+        store.save_trajectory(&parsed, &identity)?;
+        Ok(parsed)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
 #[tauri::command]
 async fn inventory_details(
     engine: tauri::State<'_, Engine>,
@@ -1770,6 +1860,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
             resource_history,
+            list_trajectories,
+            get_trajectory,
             list_process_candidates,
             preview_adoption,
             adopt_agent,
