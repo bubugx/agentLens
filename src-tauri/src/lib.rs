@@ -49,6 +49,50 @@ struct Core {
     data_path: PathBuf,
 }
 impl Core {
+    fn agent_summaries(
+        &mut self,
+        processes: &[ProcessEntry],
+        running: &HashSet<String>,
+        scanned: bool,
+    ) -> Vec<AgentSummary> {
+        definitions(&self.custom_agents)
+            .iter()
+            .filter(|d| d.enabled)
+            .map(|definition| {
+                let id = &definition.id;
+                let name = &definition.name;
+                let files: Vec<_> = self.files.values().filter(|f| f.agent == *id).collect();
+                let procs: Vec<_> = processes.iter().filter(|p| p.agent == *id).collect();
+                let storage = files.iter().map(|f| f.size).sum();
+                let file_count = files.len();
+                let session_count = files.iter().filter(|f| f.session_id.is_some()).count();
+                let reclaimable = files
+                    .iter()
+                    .filter(|f| f.eligible && !running.contains(id))
+                    .map(|f| f.size)
+                    .sum();
+                drop(files);
+                let baseline = if scanned {
+                    *self.baseline.entry(id.to_string()).or_insert(storage)
+                } else {
+                    storage
+                };
+                AgentSummary {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    storage,
+                    memory: procs.iter().map(|p| p.memory).sum(),
+                    cpu: procs.iter().map(|p| p.cpu).sum(),
+                    files: file_count,
+                    sessions: session_count,
+                    processes: procs.len(),
+                    reclaimable,
+                    growth: storage as i64 - baseline as i64,
+                    installed: self.roots.iter().any(|r| r.agent == *id) || !procs.is_empty(),
+                }
+            })
+            .collect()
+    }
     fn collect_processes(&mut self, previous: &[ProcessEntry]) -> Vec<ProcessEntry> {
         let mut current = processes(
             &mut self.system,
@@ -322,9 +366,9 @@ impl Engine {
             return Ok(view);
         }
         let current_processes = core.collect_processes(&view.processes);
+        let running = process_analysis::running_agents(&current_processes);
         if core.process_activity_initialized
-            && process_analysis::running_agents(&view.processes)
-                != process_analysis::running_agents(&current_processes)
+            && process_analysis::running_agents(&view.processes) != running
         {
             self.request_scan();
         }
@@ -361,43 +405,7 @@ impl Engine {
         let prior_memory: u64 = view.agents.iter().map(|a| a.memory).sum();
         let prior_cpu: f32 = view.agents.iter().map(|a| a.cpu).sum();
         let had_prior = !view.agents.is_empty();
-        view.agents = definitions(&core.custom_agents)
-            .iter()
-            .filter(|d| d.enabled)
-            .map(|definition| {
-                let id = &definition.id;
-                let name = &definition.name;
-                let files: Vec<_> = core.files.values().filter(|f| f.agent == *id).collect();
-                let procs: Vec<_> = view.processes.iter().filter(|p| p.agent == *id).collect();
-                let storage = files.iter().map(|f| f.size).sum();
-                let file_count = files.len();
-                let session_count = files.iter().filter(|f| f.session_id.is_some()).count();
-                let reclaimable = files
-                    .iter()
-                    .filter(|f| f.eligible && procs.is_empty())
-                    .map(|f| f.size)
-                    .sum();
-                drop(files);
-                let baseline = if view.scanned_at > 0 {
-                    *core.baseline.entry(id.to_string()).or_insert(storage)
-                } else {
-                    storage
-                };
-                AgentSummary {
-                    id: id.to_string(),
-                    name: name.to_string(),
-                    storage,
-                    memory: procs.iter().map(|p| p.memory).sum(),
-                    cpu: procs.iter().map(|p| p.cpu).sum(),
-                    files: file_count,
-                    sessions: session_count,
-                    processes: procs.len(),
-                    reclaimable,
-                    growth: storage as i64 - baseline as i64,
-                    installed: view.roots.iter().any(|r| r.agent == *id) || !procs.is_empty(),
-                }
-            })
-            .collect();
+        view.agents = core.agent_summaries(&view.processes, &running, view.scanned_at > 0);
         view.memory_delta = if had_prior {
             view.agents.iter().map(|a| a.memory).sum::<u64>() as i64 - prior_memory as i64
         } else {
@@ -430,7 +438,6 @@ impl Engine {
             core.store.point(&p, core.settings.retention_days)?;
             view.history = core.store.history();
         }
-        let running = process_analysis::running_agents(&view.processes);
         for file in &mut view.files {
             if file.eligible && running.contains(&file.agent) {
                 file.eligible = false;
@@ -1925,6 +1932,88 @@ mod safety_tests {
 #[cfg(test)]
 mod inventory_engine_tests {
     use super::*;
+    #[test]
+    fn cleanup_summaries_count_idle_leftovers_but_keep_running_agents_protected() {
+        let directory = tempfile::tempdir().unwrap();
+        let engine = Engine::new(&directory.path().join("data")).unwrap();
+        let candidate = FileEntry {
+            id: "candidate".into(),
+            root_id: "root".into(),
+            path: "/fixture/tmp/old.bin".into(),
+            relative_path: "tmp/old.bin".into(),
+            agent: "codex".into(),
+            category: "temporary".into(),
+            size: 4096,
+            modified: 1,
+            identity: "fixture".into(),
+            eligible: true,
+            reason: "Stable old temporary file".into(),
+            cleanup_status: "eligible".into(),
+            session_id: None,
+        };
+        let mut retained = candidate.clone();
+        retained.id = "/fixture/tmp/retained.bin".into();
+        retained.path = retained.id.clone();
+        retained.size = 8192;
+        retained.eligible = false;
+        let mut other = candidate.clone();
+        other.id = "/fixture/claude/tmp/old.bin".into();
+        other.path = other.id.clone();
+        other.agent = "claude".into();
+        other.size = 16384;
+        let mut core = engine.core.lock().unwrap();
+        core.files = [candidate, retained, other]
+            .into_iter()
+            .map(|f| (f.id.clone(), f))
+            .collect();
+        let mut process = resources::fixture(1, None, 10, "");
+        let mut service = resources::fixture(2, None, 10, "");
+        service.agent = "claude".into();
+        service.assessment.category = "keep".into();
+        for category in [
+            "suggested",
+            "active",
+            "keep",
+            "review",
+            "observing",
+            "protected",
+        ] {
+            process.assessment.category = category.into();
+            let processes = [process.clone(), service.clone()];
+            let summaries = core.agent_summaries(
+                &processes,
+                &process_analysis::running_agents(&processes),
+                true,
+            );
+            let codex = summaries.iter().find(|a| a.id == "codex").unwrap();
+            assert_eq!(
+                codex.reclaimable,
+                if category == "suggested" { 4096 } else { 0 },
+                "{category}"
+            );
+            assert_eq!((codex.processes, codex.memory, codex.cpu), (1, 100, 2.5));
+            assert_eq!((codex.files, codex.storage), (2, 12288));
+            assert_eq!(
+                summaries
+                    .iter()
+                    .find(|a| a.id == "claude")
+                    .unwrap()
+                    .reclaimable,
+                0
+            );
+        }
+        process.assessment.category = "suggested".into();
+        service.agent = "codex".into();
+        let processes = [process, service];
+        let summaries = core.agent_summaries(
+            &processes,
+            &process_analysis::running_agents(&processes),
+            true,
+        );
+        let codex = summaries.iter().find(|a| a.id == "codex").unwrap();
+        assert_eq!(codex.reclaimable, 0);
+        assert_eq!((codex.processes, codex.memory), (2, 200));
+    }
     #[test]
     fn inventory_worker_releases_resource_lock_and_preserves_files_when_cancelled() {
         let directory = tempfile::tempdir().unwrap();
