@@ -19,6 +19,14 @@ pub enum Format {
     /// Codex: cumulative `total_token_usage` in `token_count` events.
     Codex,
 }
+impl Format {
+    pub fn agent(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+        }
+    }
+}
 pub fn supported(agent: &str) -> bool {
     matches!(agent, "claude" | "codex")
 }
@@ -26,16 +34,16 @@ pub fn format(agent: &str, path: &Path) -> Option<Format> {
     if path.extension().is_none_or(|e| e != "jsonl") {
         return None;
     }
-    match agent {
-        "claude" => return Some(Format::Claude),
-        "codex" => return Some(Format::Codex),
-        _ => {}
-    }
     // Project roots may contain copies of agent stores, e.g. `<repo>/.claude/projects`.
     path.components()
         .find_map(|c| match c.as_os_str().to_str() {
             Some(".claude") => Some(Format::Claude),
             Some(".codex") => Some(Format::Codex),
+            _ => None,
+        })
+        .or(match agent {
+            "claude" => Some(Format::Claude),
+            "codex" => Some(Format::Codex),
             _ => None,
         })
 }
@@ -232,6 +240,7 @@ pub fn refresh(
         let Some(format) = format(&session.agent, path) else {
             continue;
         };
+        session.agent = format.agent().into();
         let key = key(&session.agent, path);
         if !seen.insert(key.clone()) {
             session.tokens = rows.get(&key).map(|r| r.state.usage);
@@ -409,6 +418,33 @@ mod tests {
     }
 
     #[test]
+    fn session_directories_override_project_ownership_and_keep_global_root_fallback() {
+        for (owner, path, expected) in [
+            (
+                "claude",
+                "/repo/.codex/sessions/a.jsonl",
+                Some(Format::Codex),
+            ),
+            (
+                "codex",
+                "/repo/.claude/projects/a.jsonl",
+                Some(Format::Claude),
+            ),
+            (
+                "unknown",
+                "/repo/.claude/projects/a.jsonl",
+                Some(Format::Claude),
+            ),
+            ("claude", "/custom-store/a.jsonl", Some(Format::Claude)),
+            ("codex", "/custom-store/a.jsonl", Some(Format::Codex)),
+            ("unknown", "/repo/a.jsonl", None),
+            ("claude", "/repo/.codex/config.json", None),
+        ] {
+            assert_eq!(format(owner, Path::new(path)), expected, "{owner}: {path}");
+        }
+    }
+
+    #[test]
     fn refresh_aggregates_by_agent_and_project_and_keeps_removed_sessions() {
         let dir = tempfile::tempdir().unwrap();
         let claude_path = dir.path().join(".claude/projects/p/a.jsonl");
@@ -438,16 +474,20 @@ mod tests {
         let changed = refresh(&mut rows, &mut sessions, 1, &|| false);
         assert_eq!(changed.len(), 2);
         assert_eq!(sessions[0].tokens.unwrap().total(), 10);
+        assert_eq!(sessions[0].agent, "claude");
         assert_eq!(sessions[1].tokens.unwrap().total(), 25);
         assert_eq!(sessions[2].tokens, None);
         assert!(refresh(&mut rows, &mut sessions, 2, &|| false).is_empty());
         let totals = totals(rows.values());
         assert_eq!(totals["codex"].total, 25);
         assert_eq!(totals["codex"].usage.cache_read, 10);
+        assert_eq!(totals["claude"].total, 10);
+        assert!(!totals.contains_key("unknown"));
         assert!(!totals.contains_key("gemini"));
         let projects = projects(rows.values());
         assert_eq!(projects.len(), 2);
         assert_eq!(projects[0].agent, "codex");
+        assert_eq!(projects[1].agent, "claude");
         // Deleted session files still count towards consumed tokens.
         fs::remove_file(&codex_path).unwrap();
         sessions.remove(1);
