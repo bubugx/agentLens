@@ -28,7 +28,7 @@ import {
   TriangleAlert,
 } from "lucide-vue-next";
 import type { FileEntry, Page, Process, Settings, Snapshot } from "../lib/types";
-import { AGENT_META, bytes, relativeTime } from "../lib/types";
+import { AGENT_META, bytes, relativeTime, tokenTotal, tokens } from "../lib/types";
 import AgentIcon from "./AgentIcon.vue";
 import AgentTable from "./AgentTable.vue";
 import Badge from "./Badge.vue";
@@ -380,6 +380,7 @@ const sum = (key: "memory" | "cpu" | "reclaimable") =>
               <th>{{ t("Agent") }}</th>
               <th>{{ t("Attribution") }}</th>
               <th>{{ t("Size") }}</th>
+              <th>{{ t("Tokens") }}</th>
               <th>{{ t("Modified") }}</th>
               <th />
             </tr>
@@ -421,6 +422,9 @@ const sum = (key: "memory" | "cpu" | "reclaimable") =>
                 </Badge>
               </td>
               <td class="tabular">{{ bytes(s.size) }}</td>
+              <td class="tabular secondary">
+                {{ tokenTotal(s.tokens) === null ? "—" : tokens(tokenTotal(s.tokens)!) }}
+              </td>
               <td class="secondary">{{ relativeTime(s.modified) }}</td>
               <td>
                 <button

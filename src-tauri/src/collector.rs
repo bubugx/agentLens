@@ -17,6 +17,7 @@ pub const AGENTS: &[(&str, &str)] = &[
     ("gemini", "Gemini CLI"),
     ("opencode", "OpenCode"),
     ("aider", "Aider"),
+    ("devin", "Devin"),
     ("unknown", "Unassigned projects"),
 ];
 pub fn now() -> u64 {
@@ -36,6 +37,8 @@ pub fn discover() -> Vec<Root> {
         ("gemini", home.join(".gemini")),
         ("opencode", home.join(".local/share/opencode")),
         ("aider", home.join(".aider")),
+        ("devin", home.join(".local/share/devin")),
+        ("devin", home.join(".cache/devin")),
     ];
     if let Some(p) = std::env::var_os("CODEX_HOME") {
         specs.retain(|(a, _)| *a != "codex");
@@ -727,6 +730,7 @@ fn read_session(path: &Path, agent: &str, size: u64, modified: u64) -> Option<Se
         size,
         modified,
         confidence: confidence.into(),
+        tokens: None,
     })
 }
 pub(crate) fn identify(name: &str, exe: &str) -> Option<&'static str> {
@@ -748,6 +752,12 @@ pub(crate) fn identify(name: &str, exe: &str) -> Option<&'static str> {
         Some("opencode")
     } else if matches!(name.as_str(), "aider" | "aider.exe") {
         Some("aider")
+    } else if name.contains("devin")
+        || exe.contains("/devin.app/")
+        || exe.contains("/devin/bin/")
+        || exe.contains("\\devin\\")
+    {
+        Some("devin")
     } else {
         None
     }
@@ -1348,6 +1358,7 @@ mod tests {
             size: 128,
             modified: now(),
             confidence: "metadata".into(),
+            tokens: None,
         };
 
         let found = discover_projects(&home_path, &[], &[session.clone()], &[], &HashSet::new());
