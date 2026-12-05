@@ -4,14 +4,17 @@
 //! parent links, timestamps and agent labels. Tool inputs and outputs are read
 //! transiently to compute a length and a normalized hash for loop detection;
 //! their content is never returned or persisted.
-use crate::model::Session;
+use crate::{
+    collector::{fingerprint as file_fingerprint, path_is_safe},
+    model::Session,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
-    fs,
+    fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 const MAX_LINE: u64 = 16 * 1024 * 1024;
@@ -130,28 +133,52 @@ pub fn summary_for(session: &Session) -> TrajectorySummary {
     }
 }
 
-pub fn parse(session: &Session) -> Result<Trajectory, String> {
+pub fn parse(session: &Session, root: &Path) -> Result<Trajectory, String> {
     let path = Path::new(&session.path);
     let mut builder = Builder::default();
     builder.push(node(ROOT, None, "session", "Session", "main", 0));
     match session.agent.as_str() {
         "claude" => {
             let mut state = Claude::default();
-            builder.truncated |= each_line(path, |v| state.line(&mut builder, &v, None))?;
-            for (file, lane) in claude_subagent_files(path, &session.id) {
+            builder.truncated |= each_line(path, root, |v| state.line(&mut builder, &v, None))?;
+            let (files, partial) = claude_subagent_files(path, &session.id, root);
+            builder.truncated |= partial;
+            for (file, lane) in files {
                 builder.truncated |=
-                    each_line(&file, |v| state.line(&mut builder, &v, Some(&lane))).unwrap_or(true);
+                    each_line(&file, root, |v| state.line(&mut builder, &v, Some(&lane)))
+                        .unwrap_or(true);
             }
             state.resolve(&mut builder);
         }
         "codex" => {
             let mut state = Codex::default();
-            builder.truncated |= each_line(path, |v| state.line(&mut builder, &v))?;
+            builder.truncated |= each_line(path, root, |v| state.line(&mut builder, &v))?;
             builder.parent_session = state.parent;
         }
         _ => return Err("Trajectories are available for Claude Code and Codex sessions".into()),
     }
     Ok(builder.finish(summary_for(session)))
+}
+
+pub fn identity(session: &Session, root: &Path) -> Option<String> {
+    let (files, partial) = if session.agent == "claude" {
+        claude_subagent_files(Path::new(&session.path), &session.id, root)
+    } else {
+        (vec![], false)
+    };
+    let identities: Option<Vec<_>> = std::iter::once(Path::new(&session.path))
+        .chain(files.iter().map(|(path, _)| path.as_path()))
+        .map(|path| {
+            let meta = fs::symlink_metadata(path).ok()?;
+            (path_is_safe(path, root) && meta.is_file()).then(|| {
+                (
+                    path.to_string_lossy().into_owned(),
+                    file_fingerprint(path, &meta),
+                )
+            })
+        })
+        .collect();
+    serde_json::to_string(&(partial, identities?)).ok()
 }
 
 fn node(
@@ -212,10 +239,17 @@ impl Builder {
     }
     fn complete(&mut self, call: &str, ts: i64, output: u64, error: bool) {
         if let Some(n) = self.get(call) {
+            if error {
+                n.status = "error".into();
+            }
             if n.end.is_none() || n.status == "pending" {
                 n.end = Some(ts.max(n.start));
+                if n.status != "error" {
+                    n.status = "ok".into();
+                }
+            }
+            if output > 0 {
                 n.output_len = output;
-                n.status = if error { "error" } else { "ok" }.into();
             }
         }
     }
@@ -229,20 +263,22 @@ impl Builder {
             .min();
         nodes[0].start = first.unwrap_or(0);
         // Unpaired calls end at the next observed event (adjacent timestamp difference).
-        let mut next_start: Option<i64> = None;
-        for i in (1..nodes.len()).rev() {
-            let n = &mut nodes[i];
+        let mut starts: Vec<_> = nodes
+            .iter()
+            .skip(1)
+            .filter(|n| n.start > 0)
+            .map(|n| (n.start, n.seq))
+            .collect();
+        starts.sort_unstable();
+        for n in nodes.iter_mut().skip(1) {
             if matches!(n.kind.as_str(), "tool" | "mcp" | "agent") && n.end.is_none() {
-                match next_start.filter(|&s| s >= n.start) {
-                    Some(s) => {
-                        n.end = Some(s);
+                match starts.get(starts.partition_point(|&event| event <= (n.start, n.seq))) {
+                    Some(&(start, _)) => {
+                        n.end = Some(start);
                         n.status = "unpaired".into();
                     }
                     None => n.status = "pending".into(),
                 }
-            }
-            if n.start > 0 {
-                next_start = Some(next_start.map_or(n.start, |s| s.max(n.start)));
             }
         }
         let index = &self.index;
@@ -341,9 +377,33 @@ impl Builder {
     }
 }
 
-/// Streams JSON lines with a per-line memory bound. Returns whether any line was skipped.
-fn each_line(path: &Path, mut f: impl FnMut(Value)) -> Result<bool, String> {
-    let mut reader = BufReader::new(fs::File::open(path).map_err(|e| e.to_string())?);
+fn open_transcript(path: &Path, root: &Path) -> Result<File, String> {
+    if !path_is_safe(path, root)
+        || !fs::symlink_metadata(path)
+            .map_err(|e| e.to_string())?
+            .is_file()
+    {
+        return Err("Invalid transcript path".into());
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("Invalid transcript file".into());
+    }
+    Ok(file)
+}
+
+/// Streams a bounded snapshot. Returns whether any oversized line was skipped.
+fn each_line(path: &Path, root: &Path, mut f: impl FnMut(Value)) -> Result<bool, String> {
+    let source = open_transcript(path, root)?;
+    let length = source.metadata().map_err(|e| e.to_string())?.len();
+    let mut reader = BufReader::new(source.take(length));
     let mut buf = Vec::new();
     let mut skipped = false;
     loop {
@@ -703,57 +763,116 @@ impl Claude {
     }
 }
 
-fn claude_subagent_files(path: &Path, session: &str) -> Vec<(std::path::PathBuf, String)> {
-    let lane = |p: &Path| {
-        p.file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .trim_start_matches("agent-")
-            .to_string()
-    };
+fn claude_subagent_files(
+    path: &Path,
+    session: &str,
+    root: &Path,
+) -> (Vec<(PathBuf, String)>, bool) {
     let mut files = vec![];
-    if let (Some(dir), Some(stem)) = (path.parent(), path.file_stem()) {
-        if let Ok(entries) = fs::read_dir(dir.join(stem).join("subagents")) {
-            files.extend(
-                entries
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| p.extension().is_some_and(|x| x == "jsonl") && !p.is_symlink())
-                    .take(MAX_SUBAGENT_FILES)
-                    .map(|p| {
-                        let l = lane(&p);
-                        (p, l)
-                    }),
-            );
-        }
-        // Earlier releases wrote sidechains as sibling `agent-*.jsonl` files.
-        if let Ok(entries) = fs::read_dir(dir) {
-            for p in entries.flatten().map(|e| e.path()).take(4096) {
-                if files.len() >= MAX_SUBAGENT_FILES {
-                    break;
+    let mut partial = false;
+    let directory = path.with_extension("").join("subagents");
+    match fs::symlink_metadata(&directory) {
+        Ok(meta) if meta.is_dir() && path_is_safe(&directory, root) => {
+            match fs::read_dir(&directory) {
+                Ok(entries) => {
+                    for entry in entries {
+                        match entry {
+                            Ok(e) if e.path().extension().is_some_and(|x| x == "jsonl") => {
+                                files.push(e.path())
+                            }
+                            Err(_) => partial = true,
+                            _ => {}
+                        }
+                    }
                 }
-                let name = p.file_name().unwrap_or_default().to_string_lossy();
-                if !name.starts_with("agent-") || !name.ends_with(".jsonl") || p.is_symlink() {
-                    continue;
-                }
-                let Ok(file) = fs::File::open(&p) else {
-                    continue;
-                };
-                let mut first = Vec::new();
-                if BufReader::new(file.take(64 * 1024))
-                    .read_until(b'\n', &mut first)
-                    .is_ok()
-                    && serde_json::from_slice::<Value>(&first)
-                        .is_ok_and(|v| v["sessionId"].as_str() == Some(session))
-                {
-                    let l = lane(&p);
-                    files.push((p, l));
-                }
+                Err(_) => partial = true,
             }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => partial = true,
+    }
+    // Earlier releases wrote sidechains beside the main transcript.
+    if let Some(dir) = path.parent() {
+        if path_is_safe(path, root) {
+            match fs::read_dir(dir) {
+                Ok(entries) => {
+                    let mut legacy = vec![];
+                    for entry in entries {
+                        match entry {
+                            Ok(e) => {
+                                let name = e.file_name().to_string_lossy().into_owned();
+                                if name.starts_with("agent-") && name.ends_with(".jsonl") {
+                                    legacy.push(e.path());
+                                }
+                            }
+                            Err(_) => partial = true,
+                        }
+                    }
+                    legacy.sort();
+                    partial |= legacy.len() > 4096;
+                    for p in legacy.into_iter().take(4096) {
+                        let read = open_transcript(&p, root).and_then(|f| {
+                            let mut first = Vec::new();
+                            BufReader::new(f.take(64 * 1024))
+                                .read_until(b'\n', &mut first)
+                                .map_err(|e| e.to_string())?;
+                            Ok(serde_json::from_slice::<Value>(&first)
+                                .is_ok_and(|v| v["sessionId"].as_str() == Some(session)))
+                        });
+                        match read {
+                            Ok(true) => files.push(p),
+                            Err(_) => partial = true,
+                            _ => {}
+                        }
+                    }
+                }
+                Err(_) => partial = true,
+            }
+        } else {
+            partial = true;
         }
     }
     files.sort();
-    files
+    files.dedup();
+    partial |= files.len() > MAX_SUBAGENT_FILES;
+    files.truncate(MAX_SUBAGENT_FILES);
+    let files = files
+        .into_iter()
+        .filter_map(|p| {
+            if !path_is_safe(&p, root) || !fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
+                partial = true;
+                return None;
+            }
+            let lane = p
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .trim_start_matches("agent-")
+                .to_string();
+            Some((p, lane))
+        })
+        .collect();
+    (files, partial)
+}
+
+fn duration_ms(value: &Value) -> Option<i64> {
+    let secs = value["secs"].as_u64();
+    let nanos = value["nanos"].as_u64();
+    if secs.is_none() && nanos.is_none() {
+        return None;
+    }
+    i64::try_from(
+        secs.unwrap_or(0)
+            .checked_mul(1000)?
+            .checked_add(nanos.unwrap_or(0) / 1_000_000)?,
+    )
+    .ok()
+}
+fn result_error(result: &Value) -> bool {
+    result.get("Err").is_some()
+        || [result, &result["Ok"]]
+            .into_iter()
+            .any(|r| r["isError"].as_bool() == Some(true) || r["is_error"].as_bool() == Some(true))
 }
 
 #[derive(Default)]
@@ -810,48 +929,15 @@ impl Codex {
                         }
                     }
                 }
-                "mcp_tool_call_end" => {
-                    let Some(call) = p["call_id"].as_str() else {
-                        return;
-                    };
-                    let inv = &p["invocation"];
-                    let name = match (inv["server"].as_str(), inv["tool"].as_str()) {
-                        (Some(_), Some(_)) => format!(
-                            "{}.{}",
-                            label(&inv["server"], "mcp"),
-                            label(&inv["tool"], "tool")
-                        ),
-                        _ => "mcp".into(),
-                    };
-                    let error = p["result"].get("Err").is_some()
-                        || p["result"]["Ok"]["isError"].as_bool() == Some(true);
-                    let elapsed = p["duration"]["secs"].as_i64().unwrap_or(0) * 1000
-                        + p["duration"]["nanos"].as_i64().unwrap_or(0) / 1_000_000;
-                    if b.get(call).is_none() {
-                        let parent = self.parent_of(b, p);
-                        let label = b.nodes[0].agent_label.clone();
-                        let mut n = node(call, Some(&parent), "mcp", &name, &label, ts - elapsed);
-                        n.call_id = Some(call.into());
-                        (n.input_len, n.input_hash) = fingerprint(&inv["arguments"]);
-                        b.push(n);
-                    }
-                    // The MCP end event is authoritative over the later output record.
-                    b.complete(call, ts, content_len(&p["result"]), error);
-                    if let Some(n) = b.get(call) {
-                        n.kind = "mcp".into();
-                        n.name = name;
-                        if error {
-                            n.status = "error".into();
-                        }
-                    }
+                "mcp_tool_call_begin" | "mcp_tool_call_end" => self.mcp_call(b, p, ts),
+                "item_started" | "item_completed" if p["item"]["type"] == "McpToolCall" => {
+                    self.mcp_call(b, p, ts)
                 }
                 "exec_command_end" | "patch_apply_end" => {
                     let failed = p["success"].as_bool() == Some(false)
                         || p["exit_code"].as_i64().is_some_and(|c| c != 0);
-                    if let Some(n) = p["call_id"].as_str().and_then(|c| b.get(c)) {
-                        if failed {
-                            n.status = "error".into();
-                        }
+                    if let Some(call) = p["call_id"].as_str() {
+                        b.complete(call, ts, 0, failed);
                     }
                 }
                 _ => {}
@@ -890,7 +976,12 @@ impl Codex {
                 }
                 "function_call_output" | "custom_tool_call_output" | "local_shell_call_output" => {
                     if let Some(call) = p["call_id"].as_str() {
-                        let error = p["output"]["success"].as_bool() == Some(false);
+                        let encoded = p["output"]
+                            .as_str()
+                            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                        let output = encoded.as_ref().unwrap_or(&p["output"]);
+                        let error =
+                            result_error(output) || output["success"].as_bool() == Some(false);
                         b.complete(call, ts, content_len(&p["output"]), error);
                     }
                 }
@@ -902,6 +993,63 @@ impl Codex {
             if b.get(&turn).is_some_and(|n| n.status != "aborted") {
                 b.touch(&turn, ts);
             }
+        }
+    }
+    fn mcp_call(&self, b: &mut Builder, p: &Value, ts: i64) {
+        let item = p.get("item").unwrap_or(p);
+        let Some(call) = item["call_id"].as_str().or_else(|| item["id"].as_str()) else {
+            return;
+        };
+        let inv = item.get("invocation").unwrap_or(item);
+        let name = format!(
+            "{}.{}",
+            label(&inv["server"], "mcp"),
+            label(&inv["tool"], "tool")
+        );
+        let started = p["started_at_ms"].as_i64().filter(|&ms| ms > 0);
+        let at = p["completed_at_ms"]
+            .as_i64()
+            .filter(|&ms| ms > 0)
+            .unwrap_or(ts);
+        let elapsed = duration_ms(&item["duration"]);
+        let start = started
+            .or_else(|| elapsed.and_then(|ms| at.checked_sub(ms)))
+            .unwrap_or(ts);
+        if b.get(call).is_none() {
+            let mut n = node(
+                call,
+                Some(&self.parent_of(b, p)),
+                "mcp",
+                &name,
+                &b.nodes[0].agent_label,
+                start,
+            );
+            n.call_id = Some(call.into());
+            b.push(n);
+        }
+        if let Some(n) = b.get(call) {
+            n.kind = "mcp".into();
+            n.name = name;
+            if started.is_some() || elapsed.is_some() {
+                n.start = start;
+            }
+            if !inv["arguments"].is_null() {
+                (n.input_len, n.input_hash) = fingerprint(&inv["arguments"]);
+            }
+        }
+        if matches!(
+            p["type"].as_str(),
+            Some("item_started" | "mcp_tool_call_begin")
+        ) {
+            return;
+        }
+        let result = &item["result"];
+        let error = result_error(result)
+            || !item["error"].is_null()
+            || matches!(item["status"].as_str(), Some("failed" | "error"));
+        b.complete(call, at, content_len(result), error);
+        if let Some(n) = b.get(call) {
+            n.end = Some(at.max(n.start));
         }
     }
     /// Passthrough turn ids may use a different namespace than `task_started`;
@@ -1039,7 +1187,7 @@ mod tests {
                   "message":{"content":[{"type":"tool_use","id":"t4","name":"Read","input":{"file_path":"/a"}}]}}),
             ],
         );
-        let t = parse(&s).unwrap();
+        let t = parse(&s, dir.path()).unwrap();
         let get = |id: &str| t.nodes.iter().find(|n| n.id == id).unwrap();
         assert_eq!(get("u1").kind, "turn");
         assert_eq!(get("t1").parent_id.as_deref(), Some("u1"));
@@ -1106,7 +1254,7 @@ mod tests {
         ] {
             writeln!(f, "{l}").unwrap();
         }
-        let t = parse(&s).unwrap();
+        let t = parse(&s, dir.path()).unwrap();
         let grep = t.nodes.iter().find(|n| n.id == "grep1").unwrap();
         assert_eq!(grep.parent_id.as_deref(), Some("task"));
         assert_eq!(grep.agent_label, "general-purpose");
@@ -1145,7 +1293,7 @@ mod tests {
                 json!({"timestamp":at(12),"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1"}}),
             ],
         );
-        let t = parse(&s).unwrap();
+        let t = parse(&s, dir.path()).unwrap();
         let get = |id: &str| t.nodes.iter().find(|n| n.id == id).unwrap();
         assert_eq!(t.summary.parent_session_id.as_deref(), Some("parent-1"));
         assert_eq!(t.nodes[0].agent_label, "subagent");
@@ -1176,7 +1324,127 @@ mod tests {
         writeln!(f).unwrap();
         writeln!(f, "{}", json!({"a": 1})).unwrap();
         let mut seen = 0;
-        assert!(each_line(&path, |_| seen += 1).unwrap());
+        assert!(each_line(&path, dir.path(), |_| seen += 1).unwrap());
         assert_eq!(seen, 1);
+    }
+}
+
+#[cfg(test)]
+mod ponytail_regressions {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn ponytail_unpaired_call_ends_at_next_event_not_last() {
+        for order in [[2000, 10000], [10000, 2000]] {
+            let mut b = Builder::default();
+            b.push(node(ROOT, None, "session", "Session", "main", 0));
+            b.push(node("a", Some(ROOT), "tool", "Bash", "main", 1000));
+            for start in order {
+                let mut n = node(
+                    &start.to_string(),
+                    Some(ROOT),
+                    "tool",
+                    "Read",
+                    "main",
+                    start,
+                );
+                n.end = Some(start + 1000);
+                b.push(n);
+            }
+            let t = b.finish(TrajectorySummary::default());
+            assert_eq!(t.nodes[1].end, Some(2000));
+        }
+    }
+    #[test]
+    fn ponytail_exec_failure_survives_function_output() {
+        let mut b = Builder::default();
+        b.push(node(ROOT, None, "session", "Session", "main", 0));
+        let mut c = Codex::default();
+        for v in [
+            json!({"type":"response_item","timestamp":1,"payload":{"type":"function_call","call_id":"a","name":"exec_command","arguments":"{}"}}),
+            json!({"type":"event_msg","timestamp":2,"payload":{"type":"exec_command_end","call_id":"a","exit_code":1}}),
+            json!({"type":"response_item","timestamp":3,"payload":{"type":"function_call_output","call_id":"a","output":"Process exited with code 1"}}),
+        ] {
+            c.line(&mut b, &v);
+        }
+        let t = b.finish(TrajectorySummary::default());
+        assert_eq!(t.nodes[1].status, "error");
+    }
+    #[test]
+    fn ponytail_codex_mcp_item_completed_is_counted() {
+        let mut b = Builder::default();
+        b.push(node(ROOT, None, "session", "Session", "main", 0));
+        Codex::default().line(&mut b,&json!({"type":"event_msg","timestamp":3,"payload":{"type":"item_completed","item":{"type":"McpToolCall","id":"a","server":"docs","tool":"query","status":"completed","duration":{"secs":1,"nanos":0},"result":{"isError":false}}}}));
+        assert_eq!(b.finish(TrajectorySummary::default()).summary.tools, 1);
+    }
+    #[test]
+    fn mcp_items_pair_deduplicate_and_keep_precise_timing_and_errors() {
+        let mut b = Builder::default();
+        b.push(node(ROOT, None, "session", "Session", "main", 0));
+        let mut state = Codex::default();
+        for v in [
+            json!({"timestamp":1,"type":"event_msg","payload":{"type":"item_started","started_at_ms":1500,"item":{"type":"McpToolCall","id":"call","server":"docs","tool":"search","arguments":{"q":"secret"}}}}),
+            json!({"timestamp":2,"type":"response_item","payload":{"type":"function_call","call_id":"call","name":"mcp__docs__search","arguments":"{}"}}),
+            json!({"timestamp":3,"type":"response_item","payload":{"type":"function_call_output","call_id":"call","output":"{\"isError\":true}"}}),
+            json!({"timestamp":4,"type":"event_msg","payload":{"type":"item_completed","started_at_ms":1500,"completed_at_ms":3500,"item":{"type":"McpToolCall","id":"call","server":"docs","tool":"search","status":"completed","result":{"content":[]}}}}),
+        ] {
+            state.line(&mut b, &v);
+        }
+        let t = b.finish(TrajectorySummary::default());
+        assert_eq!(t.summary.tools, 1);
+        assert_eq!(t.summary.errors, 1);
+        assert_eq!(t.nodes[1].name, "docs.search");
+        assert_eq!((t.nodes[1].start, t.nodes[1].duration), (1500, 2000));
+        assert!(!serde_json::to_string(&t).unwrap().contains("secret"));
+        assert_eq!(duration_ms(&json!({"secs":u64::MAX})), None);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn ponytail_subagent_symlink_cannot_escape_monitored_tree() {
+        let d = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let path = d.path().join("projects/p/s.jsonl");
+        fs::create_dir_all(path.parent().unwrap().join("s")).unwrap();
+        fs::write(
+            &path,
+            "{\"type\":\"user\",\"uuid\":\"u\",\"timestamp\":1,\"message\":{\"content\":\"hi\"}}\n",
+        )
+        .unwrap();
+        fs::write(outside.path().join("agent-x.jsonl"),"{\"type\":\"assistant\",\"timestamp\":2,\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"outside-call\",\"name\":\"Bash\",\"input\":{}}]}}\n").unwrap();
+        std::os::unix::fs::symlink(outside.path(), path.with_extension("").join("subagents"))
+            .unwrap();
+        let s = Session {
+            id: "s".into(),
+            agent: "claude".into(),
+            project: "/p".into(),
+            path: path.to_string_lossy().into(),
+            size: 1,
+            modified: 1,
+            confidence: "metadata".into(),
+        };
+        let t = parse(&s, d.path()).unwrap();
+        assert!(!t.nodes.iter().any(|n| n.id == "outside-call"));
+        assert!(t.summary.truncated);
+        let parent = path.parent().unwrap();
+        fs::write(outside.path().join("s.jsonl"), fs::read(&path).unwrap()).unwrap();
+        fs::rename(parent, d.path().join("original-project")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), parent).unwrap();
+        assert!(parse(&s, d.path()).is_err());
+        assert!(identity(&s, d.path()).is_none());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn transcript_open_rejects_links_and_named_pipes() {
+        let d = tempfile::tempdir().unwrap();
+        let source = d.path().join("source.jsonl");
+        fs::write(&source, "{}\n").unwrap();
+        let linked = d.path().join("linked.jsonl");
+        std::os::unix::fs::symlink(&source, &linked).unwrap();
+        assert!(open_transcript(&linked, d.path()).is_err());
+        let fifo = d.path().join("pipe.jsonl");
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(open_transcript(&fifo, d.path()).is_err());
     }
 }

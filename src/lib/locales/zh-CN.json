@@ -892,7 +892,7 @@
   "Slowest step": "最慢步骤",
   "Detected loops": "检测到的循环",
   "{0} repeated {1}× with similar input": "{0} 以相似输入重复调用 {1} 次",
-  "Some oversized records were skipped; this trace may be incomplete.": "部分超大记录已跳过，此轨迹可能不完整。",
+  "Some records could not be included; this trace may be incomplete.": "部分记录未能纳入，此轨迹可能不完整。",
   "Analyzing session structure…": "正在分析会话结构…",
   "Call tree": "调用树",
   "Step": "步骤",

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, shallowRef, watch } from "vue";
+import { computed, onMounted, onScopeDispose, ref, shallowRef, watch } from "vue";
 import {
   ArrowUpRight,
   Bot,
@@ -48,6 +48,8 @@ const list = ref<TrajectorySummary[]>([]),
   limit = ref(PAGE),
   focused = ref<string | null>(null);
 let request = 0;
+let listRequest = 0;
+let disposed = false;
 
 const sessions = computed(() =>
   list.value.filter((s) =>
@@ -68,15 +70,23 @@ const gaps = computed(() => (trajectory.value ? hopGaps(trajectory.value) : new 
 const ticks = computed(() => [0, 0.25, 0.5, 0.75, 1].map((f) => f * range.value.span));
 
 async function loadList() {
+  const token = ++listRequest;
   listLoading.value = true;
   try {
-    list.value = await client.listTrajectories();
-    if (!selected.value || !list.value.some((s) => s.sessionId === selected.value))
+    const result = await client.listTrajectories();
+    if (disposed || token !== listRequest) return;
+    list.value = result;
+    if (!selected.value || !list.value.some((s) => s.sessionId === selected.value)) {
       selected.value = list.value[0]?.sessionId ?? null;
+    } else {
+      // Subagent files can change while the main transcript keeps the same metadata.
+      await load(selected.value);
+    }
   } catch (e) {
-    error.value = t(e instanceof Error ? e.message : String(e));
+    if (!disposed && token === listRequest)
+      error.value = t(e instanceof Error ? e.message : String(e));
   } finally {
-    listLoading.value = false;
+    if (!disposed && token === listRequest) listLoading.value = false;
   }
 }
 async function load(id: string | null) {
@@ -86,7 +96,10 @@ async function load(id: string | null) {
   collapsed.value = new Set();
   limit.value = PAGE;
   focused.value = null;
-  if (!id) return;
+  if (!id) {
+    loading.value = false;
+    return;
+  }
   loading.value = true;
   try {
     const result = await client.getTrajectory(id);
@@ -104,11 +117,16 @@ async function load(id: string | null) {
   }
 }
 onMounted(loadList);
-watch(selected, load, { immediate: true });
+watch(selected, load);
 watch(
   () => props.data.scannedAt,
   () => loadList(),
 );
+onScopeDispose(() => {
+  disposed = true;
+  request += 1;
+  listRequest += 1;
+});
 
 function toggle(id: string) {
   const next = new Set(collapsed.value);
@@ -357,7 +375,7 @@ function details(node: TrajectoryNode) {
           class="panel-note"
         >
           <TriangleAlert :size="13" />
-          {{ t("Some oversized records were skipped; this trace may be incomplete.") }}
+          {{ t("Some records could not be included; this trace may be incomplete.") }}
         </p>
         <div
           v-if="loading"
