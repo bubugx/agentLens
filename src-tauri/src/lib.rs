@@ -8,6 +8,7 @@ mod inventory;
 mod model;
 use inventory::*;
 mod store;
+mod trajectory;
 use collector::*;
 use model::*;
 use notify::Watcher;
@@ -41,6 +42,7 @@ struct Core {
     resource_keys: HashSet<(String, String)>,
     system: System,
     files: HashMap<String, FileEntry>,
+    sessions: Vec<Session>,
     stable: HashMap<String, (String, u64)>,
     plans: HashMap<String, (CleanupPlan, HashMap<String, String>)>,
     baseline: HashMap<String, u64>,
@@ -281,6 +283,7 @@ impl Engine {
                 resource_keys: HashSet::new(),
                 system: System::new_all(),
                 files: HashMap::new(),
+                sessions: Vec::new(),
                 stable: HashMap::new(),
                 plans: HashMap::new(),
                 baseline,
@@ -680,7 +683,8 @@ impl Engine {
         view.roots = roots;
         view.file_count = result.files.len();
         view.cleanup_summary = cleanup_summary(result.files.iter());
-        view.sessions = result.sessions.into_iter().take(300).collect();
+        view.sessions = result.sessions.iter().take(300).cloned().collect();
+        core.sessions = result.sessions;
         view.files = result
             .files
             .iter()
@@ -899,6 +903,115 @@ async fn resource_history(
     .await
     .map_err(|e| e.to_string())?
 }
+/// Traceable transcripts from the complete index, newest copy per session id.
+fn trajectory_sessions(engine: &Engine) -> Vec<(Session, PathBuf)> {
+    let Ok(core) = engine.core.lock() else {
+        return vec![];
+    };
+    let roots: HashMap<_, _> = core
+        .roots
+        .iter()
+        .map(|r| (r.id.as_str(), r.path.as_str()))
+        .collect();
+    let mut sessions: Vec<_> = core
+        .sessions
+        .iter()
+        .filter(|s| trajectory::traceable(s))
+        .filter_map(|s| {
+            let file = core.files.get(&s.path)?;
+            let root = roots.get(file.root_id.as_str())?;
+            Some((s.clone(), PathBuf::from(root)))
+        })
+        .collect();
+    sessions.sort_by(|(a, _), (b, _)| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    let mut seen = HashSet::new();
+    sessions.retain(|(s, _)| seen.insert(s.id.clone()));
+    sessions
+}
+#[tauri::command]
+async fn list_trajectories(
+    engine: tauri::State<'_, Engine>,
+) -> Result<Vec<trajectory::TrajectorySummary>, String> {
+    let sessions = trajectory_sessions(&engine);
+    let complete = engine.view.read().unwrap().scan_complete;
+    let path = engine.core.lock().unwrap().data_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut store = Store::open(&path)?;
+        let cached = store.trajectory_summaries();
+        if complete {
+            store.prune_trajectories(&sessions.iter().map(|(s, _)| s.id.clone()).collect())?;
+        }
+        Ok(sessions
+            .iter()
+            .map(|(s, root)| {
+                let fresh = cached.get(&s.id).filter(|(identity, _)| {
+                    trajectory::identity(s, root).as_ref() == Some(identity)
+                });
+                let mut summary = trajectory::summary_for(s);
+                if let Some((_, c)) = fresh {
+                    summary = trajectory::TrajectorySummary {
+                        path: summary.path,
+                        size: summary.size,
+                        modified: summary.modified,
+                        project: summary.project,
+                        ..c.clone()
+                    };
+                }
+                summary
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn get_trajectory(
+    engine: tauri::State<'_, Engine>,
+    session_id: String,
+) -> Result<trajectory::Trajectory, String> {
+    if session_id.is_empty() || session_id.len() > 512 {
+        return Err("Invalid session".into());
+    }
+    // Only sessions already discovered by the scanner can be parsed; no caller-supplied paths.
+    let (session, root) = trajectory_sessions(&engine)
+        .into_iter()
+        .find(|(s, _)| s.id == session_id)
+        .ok_or("Session not found or trajectories are not supported for this Agent")?;
+    let path = engine.core.lock().unwrap().data_path.clone();
+    tauri::async_runtime::spawn_blocking(move || read_trajectory(&session, &root, &path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+fn read_trajectory(
+    session: &Session,
+    root: &Path,
+    path: &Path,
+) -> Result<trajectory::Trajectory, String> {
+    let identity =
+        trajectory::identity(session, root).ok_or("Session file is no longer available")?;
+    let mut store = Store::open(path)?;
+    if let Some(mut cached) = store
+        .trajectory(&session.id, &identity)?
+        .filter(|t| !t.summary.truncated)
+    {
+        cached.summary.path = session.path.clone();
+        cached.summary.project = session.project.clone();
+        cached.summary.size = session.size;
+        cached.summary.modified = session.modified;
+        return Ok(cached);
+    }
+    let parsed = trajectory::parse(session, root)?;
+    if !parsed.summary.truncated && trajectory::identity(session, root).as_ref() == Some(&identity)
+    {
+        store.save_trajectory(&parsed, &identity)?;
+    }
+    Ok(parsed)
+}
+
 #[tauri::command]
 async fn inventory_details(
     engine: tauri::State<'_, Engine>,
@@ -1770,6 +1883,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
             resource_history,
+            list_trajectories,
+            get_trajectory,
             list_process_candidates,
             preview_adoption,
             adopt_agent,
@@ -2291,5 +2406,157 @@ mod adoption_engine_tests {
             }
         }
         panic!("a previously observed worker remains attributed when its adopted parent exits");
+    }
+}
+
+#[cfg(test)]
+mod ponytail_engine_regressions {
+    use super::*;
+    #[test]
+    fn ponytail_cache_must_invalidate_when_subagent_changes() {
+        let d = tempfile::tempdir().unwrap();
+        let main = d.path().join("projects/p/s.jsonl");
+        fs::create_dir_all(main.parent().unwrap().join("s/subagents")).unwrap();
+        fs::write(
+            &main,
+            "{\"type\":\"user\",\"uuid\":\"u\",\"timestamp\":1,\"message\":{\"content\":\"hi\"}}\n",
+        )
+        .unwrap();
+        let s = Session {
+            id: "s".into(),
+            agent: "claude".into(),
+            project: "/p".into(),
+            path: main.to_string_lossy().into(),
+            size: 1,
+            modified: 1,
+            confidence: "metadata".into(),
+        };
+        let identity = trajectory::identity(&s, d.path()).unwrap();
+        let mut store = Store::open(&d.path().join("db")).unwrap();
+        store
+            .save_trajectory(&trajectory::parse(&s, d.path()).unwrap(), &identity)
+            .unwrap();
+        fs::write(main.with_extension("").join("subagents/agent-x.jsonl"),"{\"type\":\"assistant\",\"timestamp\":2,\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"new-call\",\"name\":\"Bash\",\"input\":{}}]}}\n").unwrap();
+        assert!(trajectory::parse(&s, d.path())
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|n| n.id == "new-call"));
+        let cached = store
+            .trajectory(&s.id, &trajectory::identity(&s, d.path()).unwrap())
+            .unwrap();
+        assert!(
+            cached.is_none(),
+            "cache still returned {} nodes",
+            cached.unwrap().nodes.len()
+        );
+        assert!(read_trajectory(&s, d.path(), &d.path().join("db"))
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|n| n.id == "new-call"));
+        let child = main.with_extension("").join("subagents/agent-x.jsonl");
+        for remove in [false, true] {
+            let before = trajectory::identity(&s, d.path()).unwrap();
+            store
+                .save_trajectory(&trajectory::parse(&s, d.path()).unwrap(), &before)
+                .unwrap();
+            if remove {
+                fs::remove_file(&child).unwrap();
+            } else {
+                use std::io::Write;
+                writeln!(
+                    fs::OpenOptions::new().append(true).open(&child).unwrap(),
+                    "{{}}"
+                )
+                .unwrap();
+            }
+            let after = trajectory::identity(&s, d.path()).unwrap();
+            assert_ne!(before, after);
+            assert!(store.trajectory(&s.id, &after).unwrap().is_none());
+            let updated = read_trajectory(&s, d.path(), &d.path().join("db")).unwrap();
+            assert_eq!(updated.nodes.iter().any(|n| n.id == "new-call"), !remove);
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn partial_trajectories_are_retried_after_sources_recover() {
+        let d = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let main = d.path().join("projects/p/s.jsonl");
+        fs::create_dir_all(main.parent().unwrap().join("s")).unwrap();
+        fs::write(
+            &main,
+            "{\"type\":\"user\",\"uuid\":\"u\",\"timestamp\":1,\"message\":{\"content\":\"hi\"}}\n",
+        )
+        .unwrap();
+        let subagents = main.with_extension("").join("subagents");
+        std::os::unix::fs::symlink(outside.path(), &subagents).unwrap();
+        let s = Session {
+            id: "s".into(),
+            agent: "claude".into(),
+            project: "/p".into(),
+            path: main.to_string_lossy().into(),
+            size: 1,
+            modified: 1,
+            confidence: "metadata".into(),
+        };
+        let data = d.path().join("db");
+        assert!(
+            read_trajectory(&s, d.path(), &data)
+                .unwrap()
+                .summary
+                .truncated
+        );
+        let mut store = Store::open(&data).unwrap();
+        assert!(store.trajectory_summaries().is_empty());
+        fs::remove_file(&subagents).unwrap();
+        fs::create_dir(&subagents).unwrap();
+        let recovered = read_trajectory(&s, d.path(), &data).unwrap();
+        assert!(!recovered.summary.truncated);
+        assert!(store.trajectory_summaries().contains_key("s"));
+        let mut incomplete = recovered;
+        incomplete.summary.truncated = true;
+        incomplete.nodes.clear();
+        store
+            .save_trajectory(&incomplete, &trajectory::identity(&s, d.path()).unwrap())
+            .unwrap();
+        let retried = read_trajectory(&s, d.path(), &data).unwrap();
+        assert!(!retried.summary.truncated);
+        assert!(!retried.nodes.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod ponytail_index_regressions {
+    use super::*;
+    #[test]
+    fn ponytail_all_indexed_sessions_remain_traceable_past_display_cap() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("codex");
+        fs::create_dir_all(root.join("sessions")).unwrap();
+        for i in 0..301 {
+            fs::write(root.join(format!("sessions/rollout-{i}.jsonl")),format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"s-{i}\",\"cwd\":\"/repo\"}}}}\n")).unwrap();
+        }
+        let engine = Engine::new(&d.path().join("db")).unwrap();
+        {
+            let mut core = engine.core.lock().unwrap();
+            core.store.set("full_discovery_version", &1u32).unwrap();
+            core.settings.auto_discover = false;
+            core.roots = vec![Root {
+                id: "codex".into(),
+                path: root.to_string_lossy().into(),
+                agent: "codex".into(),
+                label: "Codex".into(),
+                custom: false,
+                source: "global".into(),
+            }];
+        }
+        engine.full_scan.store(false, Ordering::Relaxed);
+        engine.run_inventory(true, &|_| {}).unwrap();
+        assert_eq!(engine.core.lock().unwrap().files.len(), 301);
+        assert_eq!(trajectory_sessions(&engine).len(), 301);
+        engine.core.lock().unwrap().roots.clear();
+        assert!(trajectory_sessions(&engine).is_empty());
     }
 }
