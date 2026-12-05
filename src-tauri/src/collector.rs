@@ -523,6 +523,7 @@ pub fn scan_with_progress(
         complete: true,
     };
     let mut counted = HashSet::new();
+    let mut walked = vec![];
     for root in roots {
         let base = Path::new(&root.path);
         if !base.is_dir() || base.is_symlink() {
@@ -531,6 +532,7 @@ pub fn scan_with_progress(
             out.complete = false;
             continue;
         }
+        let mut whole = true;
         for entry in WalkDir::new(base)
             .follow_links(false)
             .same_file_system(true)
@@ -555,6 +557,7 @@ pub fn scan_with_progress(
                 Ok(e) => e,
                 Err(_) => {
                     out.complete = false;
+                    whole = false;
                     if !out.warnings.contains(&root.label) {
                         out.warnings.push(root.label.clone())
                     }
@@ -566,6 +569,7 @@ pub fn scan_with_progress(
             }
             let Ok(meta) = fs::symlink_metadata(entry.path()) else {
                 out.complete = false;
+                whole = false;
                 continue;
             };
             let path = entry.path().to_string_lossy().to_string();
@@ -574,6 +578,7 @@ pub fn scan_with_progress(
             }
             if !report(meta.len(), entry.path()) {
                 out.complete = false;
+                whole = false;
                 break;
             }
             let relative = entry.path().strip_prefix(base).unwrap_or(entry.path());
@@ -671,8 +676,13 @@ pub fn scan_with_progress(
             }
             out.files.push(file);
         }
+        if whole {
+            walked.push(base);
+        }
     }
-    stable.retain(|p, _| counted.contains(p));
+    stable.retain(|p, _| {
+        counted.contains(p) || !walked.iter().any(|base| Path::new(p).starts_with(base))
+    });
     out.files.sort_by(|a, b| b.size.cmp(&a.size));
     out.sessions.sort_by(|a, b| b.modified.cmp(&a.modified));
     out
@@ -683,7 +693,7 @@ fn read_session(path: &Path, agent: &str, size: u64, modified: u64) -> Option<Se
     let mut budget = 64 * 1024;
     let mut id = None;
     let mut project = None;
-    for line in reader.split(b'\n').take(16) {
+    for line in reader.split(b'\n').take(64) {
         let line = line.ok()?;
         if line.len() > budget {
             break;
@@ -695,14 +705,18 @@ fn read_session(path: &Path, agent: &str, size: u64, modified: u64) -> Option<Se
             } else {
                 &value
             };
-            if let Some(s) = payload["cwd"].as_str() {
-                project = Some(s.to_string());
+            if project.is_none() {
+                project = payload["cwd"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
             }
-            if let Some(s) = payload["sessionId"]
-                .as_str()
-                .or_else(|| payload["id"].as_str())
-            {
-                id = Some(s.to_string());
+            if id.is_none() {
+                id = payload["sessionId"]
+                    .as_str()
+                    .or_else(|| payload["id"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
             }
             if project.is_some() && id.is_some() {
                 break;
@@ -752,6 +766,47 @@ pub(crate) fn identify(name: &str, exe: &str) -> Option<&'static str> {
         None
     }
 }
+fn tool_position(tokens: &[String], word: &str) -> Option<usize> {
+    tokens.iter().position(|a| {
+        a == word
+            || Path::new(a).file_stem().is_some_and(|s| s == word)
+            || a.contains(&format!("/node_modules/{word}/"))
+            || a.contains(&format!("\\node_modules\\{word}\\"))
+    })
+}
+fn positional(tokens: &[String], after: usize) -> impl Iterator<Item = &str> {
+    tokens[after + 1..]
+        .iter()
+        .map(String::as_str)
+        .filter(|a| !a.starts_with('-'))
+}
+pub fn watch_mode(args: &[String]) -> bool {
+    let tokens: Vec<_> = args.iter().map(|s| s.to_lowercase()).collect();
+    let has = |word: &str| tool_position(&tokens, word).is_some();
+    let flag = |a: &str| {
+        matches!(a, "--watch" | "watch" | "--watchall" | "--watch-all")
+            || a.strip_prefix("--watch=")
+                .is_some_and(|v| !matches!(v, "false" | "0" | "no"))
+    };
+    let disabled = tokens.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--run" | "--no-watch" | "--watch=false" | "--watch=0"
+        )
+    });
+    tokens.iter().any(|a| flag(a))
+        || ["nodemon", "cargo-watch", "watchexec", "chokidar"]
+            .iter()
+            .any(|w| has(w))
+        || (tokens.iter().any(|a| a == "-w")
+            && ["tsc", "vue-tsc", "tsup", "webpack", "rollup", "mocha"]
+                .iter()
+                .any(|w| has(w)))
+        || (has("playwright") && tokens.iter().any(|a| a == "--ui"))
+        || (!disabled
+            && tool_position(&tokens, "vitest")
+                .is_some_and(|i| !positional(&tokens, i).any(|a| a == "run")))
+}
 pub fn process_purpose(
     name: &str,
     exe: &str,
@@ -761,14 +816,9 @@ pub fn process_purpose(
     let name = name.to_lowercase();
     let exe = exe.to_lowercase();
     let tokens: Vec<_> = args.iter().map(|s| s.to_lowercase()).collect();
-    let has = |word: &str| {
-        tokens.iter().any(|a| {
-            a == word
-                || Path::new(a).file_stem().is_some_and(|s| s == word)
-                || a.contains(&format!("/node_modules/{word}/"))
-                || a.contains(&format!("\\node_modules\\{word}\\"))
-        })
-    };
+    let tool = |word: &str| tool_position(&tokens, word);
+    let has = |word: &str| tool(word).is_some();
+    let sub = |word: &str| tool(word).and_then(|i| positional(&tokens, i).next());
     if name.contains("renderer") || tokens.iter().any(|a| a == "--type=renderer") {
         return ("renderer", "Renderer process name or renderer flag");
     }
@@ -794,21 +844,81 @@ pub fn process_purpose(
     {
         return ("mcp", "MCP server executable or startup argument");
     }
-    if ["vite", "next", "nuxt", "webpack-dev-server"]
-        .iter()
-        .any(|n| has(n))
+    if let Some(framework) = [
+        "vite",
+        "next",
+        "nuxt",
+        "nuxi",
+        "astro",
+        "webpack-dev-server",
+    ]
+    .into_iter()
+    .find(|n| has(n))
     {
-        return ("devserver", "Known development server entry point");
+        return if matches!(sub(framework), Some("build" | "generate" | "export")) {
+            ("build", "Framework build subcommand")
+        } else {
+            ("devserver", "Known development server entry point")
+        };
+    }
+    if has("cargo") || name == "cargo" {
+        return match sub("cargo") {
+            Some("test" | "t" | "nextest" | "bench") => ("test", "Cargo test subcommand"),
+            Some("build" | "b" | "check" | "c" | "clippy" | "doc" | "fmt") => {
+                ("build", "Cargo build subcommand")
+            }
+            _ => (
+                "unknown",
+                "Cargo subcommand may run a program or service; its task is not established",
+            ),
+        };
+    }
+    if name == "go" || name == "go.exe" {
+        match sub("go") {
+            Some("build" | "vet" | "generate") => return ("build", "Go build subcommand"),
+            Some("test") => return ("test", "Go test subcommand"),
+            _ => {}
+        }
+    }
+    if let Some(runner) = ["npm", "pnpm", "yarn", "bun"].into_iter().find(|n| has(n)) {
+        let mut words = tool(runner)
+            .map(|i| positional(&tokens, i))
+            .into_iter()
+            .flatten();
+        let mut script = words.next().unwrap_or_default();
+        if matches!(script, "run" | "run-script") {
+            script = words.next().unwrap_or_default();
+        }
+        match script.split([':', '-']).next().unwrap_or_default() {
+            "test" | "t" | "e2e" => return ("test", "Package manager test script"),
+            "build" | "compile" | "typecheck" | "lint" => {
+                return ("build", "Package manager build script")
+            }
+            "dev" | "start" | "serve" | "preview" | "watch" => {
+                return ("devserver", "Package manager development server script")
+            }
+            _ => {}
+        }
     }
     if [
-        "esbuild", "tsc", "webpack", "rollup", "cargo", "rustc", "swiftc",
+        "esbuild",
+        "tsc",
+        "vue-tsc",
+        "tsup",
+        "webpack",
+        "rollup",
+        "rustc",
+        "swiftc",
+        "make",
+        "ninja",
+        "xcodebuild",
     ]
     .iter()
     .any(|n| has(n) || name == *n)
     {
         return ("build", "Known compiler or build tool entry point");
     }
-    if ["vitest", "jest", "pytest", "playwright"]
+    if ["vitest", "jest", "pytest", "playwright", "mocha"]
         .iter()
         .any(|n| has(n))
     {
@@ -1069,9 +1179,7 @@ pub fn processes(
                     disk_read: disk.map_or(p.disk_usage().total_read_bytes, |v| v.0),
                     disk_written: disk.map_or(p.disk_usage().total_written_bytes, |v| v.1),
                     io_readable: disk.is_some(),
-                    watch_mode: args
-                        .iter()
-                        .any(|a| a == "--watch" || a == "watch" || a.starts_with("--watch=")),
+                    watch_mode: watch_mode(&args),
                     ..Default::default()
                 },
                 assessment: ProcessAssessment::default(),
@@ -1330,6 +1438,121 @@ mod tests {
             .0,
             "devserver"
         );
+    }
+    #[test]
+    fn subcommands_and_watch_flags_refine_task_purpose() {
+        let args = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        let purpose = |name: &str, cmd: &str| process_purpose(name, "", &args(cmd), "codex").0;
+        assert_eq!(
+            purpose("node", "node /p/node_modules/vite/bin/vite.js build"),
+            "build"
+        );
+        assert_eq!(
+            purpose("node", "node /p/node_modules/.bin/next dev"),
+            "devserver"
+        );
+        assert_eq!(purpose("cargo", "cargo build --release"), "build");
+        assert_eq!(purpose("cargo", "cargo test -p core"), "test");
+        assert_eq!(purpose("cargo", "cargo run --bin server"), "unknown");
+        assert_eq!(purpose("cargo", "cargo tauri dev"), "unknown");
+        assert_eq!(purpose("go", "go test ./..."), "test");
+        assert_eq!(purpose("go", "go run ."), "unknown");
+        assert_eq!(
+            purpose(
+                "node",
+                "node /usr/lib/node_modules/npm/bin/npm-cli.js run build:web"
+            ),
+            "build"
+        );
+        assert_eq!(purpose("pnpm", "pnpm test"), "test");
+        assert_eq!(
+            purpose(
+                "node",
+                "node /usr/lib/node_modules/npm/bin/npm-cli.js run dev"
+            ),
+            "devserver"
+        );
+        assert_eq!(
+            purpose(
+                "node",
+                "node /usr/lib/node_modules/npm/bin/npx-cli.js vitest run"
+            ),
+            "test"
+        );
+        assert!(!watch_mode(&args(
+            "node /p/node_modules/vitest/vitest.mjs run"
+        )));
+        assert!(watch_mode(&args("node /p/node_modules/vitest/vitest.mjs")));
+        assert!(!watch_mode(&args(
+            "node /p/node_modules/vitest/vitest.mjs --watch=false"
+        )));
+        assert!(watch_mode(&args(
+            "node /p/node_modules/typescript/bin/tsc -w"
+        )));
+        assert!(!watch_mode(&args("make -w all")));
+        assert!(watch_mode(&args(
+            "node /p/node_modules/jest/bin/jest.js --watchAll"
+        )));
+        assert!(watch_mode(&args(
+            "node /p/node_modules/.bin/nodemon index.js"
+        )));
+        assert!(!watch_mode(&args(
+            "node /p/node_modules/esbuild/bin/esbuild --watch=false"
+        )));
+        assert!(!watch_mode(&args("cargo build")));
+    }
+    #[test]
+    fn session_metadata_keeps_the_first_project_and_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        fs::write(
+            &path,
+            concat!(
+                "{\"type\":\"summary\",\"summary\":\"x\"}\n",
+                "{\"type\":\"user\",\"sessionId\":\"a\",\"cwd\":\"/repo\"}\n",
+                "{\"type\":\"user\",\"sessionId\":\"b\",\"cwd\":\"/repo/sub\"}\n",
+            ),
+        )
+        .unwrap();
+        let session = read_session(&path, "claude", 1, 1).unwrap();
+        assert_eq!(
+            (session.id.as_str(), session.project.as_str()),
+            ("a", "/repo")
+        );
+        assert_eq!(session.confidence, "metadata");
+    }
+    #[test]
+    fn interrupted_scans_keep_stability_observations() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "a").unwrap();
+        let r = Root {
+            id: "r".into(),
+            path: dir.path().to_string_lossy().into(),
+            agent: "codex".into(),
+            label: "Fixture".into(),
+            custom: false,
+            source: "manual".into(),
+        };
+        let unseen = dir.path().join("b.txt").to_string_lossy().into_owned();
+        let mut stable = HashMap::from([(unseen.clone(), ("id".to_string(), 1))]);
+        let partial = scan_with_progress(
+            &[r.clone()],
+            &HashMap::new(),
+            &HashSet::new(),
+            &mut stable,
+            &CleanupPolicy::default(),
+            &|_, _| false,
+        );
+        assert!(!partial.complete);
+        assert_eq!(stable.get(&unseen), Some(&("id".to_string(), 1)));
+        scan(
+            &[r],
+            &HashMap::new(),
+            &HashSet::new(),
+            &mut stable,
+            &CleanupPolicy::default(),
+        );
+        assert!(!stable.contains_key(&unseen));
     }
     #[test]
     fn projects_are_discovered_from_session_metadata_and_respect_ignored_roots() {
