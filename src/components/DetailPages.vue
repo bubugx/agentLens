@@ -13,6 +13,7 @@ import ThemeSettings from "./ThemeSettings.vue";
 import MonitoredDirectories from "./MonitoredDirectories.vue";
 import ActivityView from "./ActivityView.vue";
 import ProcessList from "./ProcessList.vue";
+import McpView from "./McpView.vue";
 import { computed, ref } from "vue";
 import {
   Plus,
@@ -447,6 +448,12 @@ const sum = (key: "memory" | "cpu" | "reclaimable") =>
         <template #icon><Terminal :size="24" /></template>
       </EmptyState>
     </section>
+  </template>
+  <template v-else-if="page === 'MCP'">
+    <McpView
+      :data="data"
+      :query="query"
+    />
   </template>
   <template v-else-if="page === 'Processes'">
     <PageHeading :title="t('Processes')">

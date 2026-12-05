@@ -6,6 +6,7 @@ export type Page =
   | "Agents"
   | "Storage"
   | "Sessions"
+  | "MCP"
   | "Processes"
   | "Cleanup"
   | "Activity"
@@ -98,6 +99,33 @@ export interface Session {
   size: number;
   modified: number;
   confidence: string;
+}
+export interface McpToolUsage {
+  agent: string;
+  server: string;
+  tool: string;
+  calls: number;
+  errors: number;
+  unpaired: number;
+  subagentCalls: number;
+  sessions: number;
+  timedCalls: number;
+  /** Milliseconds. */
+  avgDuration: number;
+  p95Duration: number;
+  maxDuration: number;
+  avgInputLen: number;
+  avgOutputLen: number | null;
+}
+export interface McpUsageReport {
+  /** Unix seconds. */
+  since: number;
+  sessions: number;
+  failedSessions: number;
+  partialSessions: number;
+  sessionsWithMcp: number;
+  calls: number;
+  tools: McpToolUsage[];
 }
 export interface HistoryPoint {
   time: number;
