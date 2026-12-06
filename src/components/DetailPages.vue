@@ -15,6 +15,7 @@ import ActivityView from "./ActivityView.vue";
 import ProcessList from "./ProcessList.vue";
 import TrajectoryView from "./TrajectoryView.vue";
 import { traceable } from "../lib/trajectory";
+import McpView from "./McpView.vue";
 import { computed, ref } from "vue";
 import {
   Plus,
@@ -470,6 +471,12 @@ const sum = (key: "memory" | "cpu" | "reclaimable") =>
       :query="query"
       :initial="traceSession"
       @reveal="emit('reveal', $event)"
+    />
+  </template>
+  <template v-else-if="page === 'MCP'">
+    <McpView
+      :data="data"
+      :query="query"
     />
   </template>
   <template v-else-if="page === 'Processes'">

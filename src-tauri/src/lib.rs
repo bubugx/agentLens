@@ -5,6 +5,7 @@ mod resources;
 use adoption::*;
 mod collector;
 mod inventory;
+mod mcp;
 mod model;
 use inventory::*;
 mod store;
@@ -198,6 +199,7 @@ impl Core {
 struct Engine {
     core: Arc<Mutex<Core>>,
     view: Arc<RwLock<Snapshot>>,
+    mcp_read: Arc<tauri::async_runtime::Mutex<()>>,
     dirty: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     forced: Arc<AtomicBool>,
@@ -292,6 +294,7 @@ impl Engine {
                 data_path: path.to_path_buf(),
             })),
             view: Arc::new(RwLock::new(snapshot)),
+            mcp_read: Arc::default(),
             dirty: Arc::new(AtomicBool::new(true)),
             paused: Arc::new(AtomicBool::new(false)),
             forced: Arc::new(AtomicBool::new(false)),
@@ -1012,6 +1015,34 @@ fn read_trajectory(
     Ok(parsed)
 }
 
+#[tauri::command]
+async fn mcp_usage(
+    engine: tauri::State<'_, Engine>,
+    days: u64,
+) -> Result<mcp::McpUsageReport, String> {
+    if ![1, 7, 30].contains(&days) {
+        return Err("Invalid MCP usage range".into());
+    }
+    let _read = engine.mcp_read.lock().await;
+    let core = Arc::clone(&engine.core);
+    tauri::async_runtime::spawn_blocking(move || {
+        // Use the full scanner index. The published session list is capped for display.
+        let sessions = {
+            let core = core
+                .lock()
+                .map_err(|_| "Unable to read the MCP session index")?;
+            mcp::transcripts(core.files.values(), &core.roots)
+        };
+        let until = now();
+        Ok(mcp::usage(
+            until.saturating_sub(days * 86400),
+            until,
+            &sessions,
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
 #[tauri::command]
 async fn inventory_details(
     engine: tauri::State<'_, Engine>,
@@ -1885,6 +1916,7 @@ pub fn run() {
             resource_history,
             list_trajectories,
             get_trajectory,
+            mcp_usage,
             list_process_candidates,
             preview_adoption,
             adopt_agent,

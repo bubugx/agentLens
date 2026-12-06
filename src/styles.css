@@ -7982,3 +7982,113 @@ html[lang="en-US"] .heading-dot {
     border-bottom: 1px solid var(--border);
   }
 }
+.mcp-server-row > td {
+  background: var(--surface-muted);
+  padding-top: 0;
+  padding-bottom: 0;
+}
+.mcp-server-row .inline-agent {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.mcp-server-row strong {
+  font-weight: 500;
+  color: var(--text);
+}
+.mcp-tool-name {
+  display: block;
+  max-width: 260px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  padding-left: 22px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--text);
+}
+.mcp-table small {
+  font-size: inherit;
+}
+.mcp-strip > div,
+.mcp-strip > div > span:last-child {
+  min-width: 0;
+}
+.mcp-strip strong small {
+  display: block;
+  margin: 6px 0 0;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  letter-spacing: normal;
+}
+.mcp-coverage {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.6;
+  margin: 12px 2px 0;
+}
+.mcp-toolbar,
+.mcp-toolbar .inline-controls {
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.mcp-toolbar .button[aria-pressed="true"] {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+}
+.mcp-server-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 12px 0;
+  gap: 16px;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+}
+.mcp-server-toggle:hover {
+  color: var(--accent);
+}
+.mcp-server-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.mcp-expanded {
+  transform: rotate(90deg);
+}
+.mcp-share {
+  display: block;
+  width: 88px;
+  height: 4px;
+  flex-shrink: 0;
+  border-radius: 4px;
+  background: var(--border);
+  overflow: hidden;
+}
+.mcp-share i {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+.mcp-slowest {
+  color: var(--accent);
+  font-weight: 600;
+}
+.mcp-table tbody tr:not(.mcp-server-row):hover {
+  background: var(--surface-muted);
+}
+@media (max-width: 900px) {
+  .mcp-strip {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .mcp-strip > div:nth-child(2) {
+    border-right: 0;
+  }
+  .mcp-strip > div:nth-child(-n + 2) {
+    border-bottom: 1px solid var(--border);
+  }
+}

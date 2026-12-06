@@ -23,7 +23,9 @@ import type {
   ProcessStopResult,
   Trajectory,
   TrajectorySummary,
+  McpUsageReport,
 } from "./types";
+import { demoMcpUsage, type McpRange } from "./mcp";
 export const native = isTauri();
 let preview = native ? demoSnapshot() : restoreDemoAdoption(demoSnapshot());
 const callbacks = new Set<(s: Snapshot) => void>();
@@ -327,6 +329,10 @@ export async function detachAgent(id: string): Promise<Snapshot> {
   preview = demoDetach(preview, id);
   emit();
   return preview;
+}
+
+export async function mcpUsage(days: McpRange): Promise<McpUsageReport> {
+  return native ? invoke("mcp_usage", { days }) : demoMcpUsage(preview.sessions, days);
 }
 
 export async function resourceHistory(

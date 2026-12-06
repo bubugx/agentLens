@@ -125,6 +125,47 @@ impl Store {
             "#,
         )
         .map_err(|e| e.to_string())?;
+        // Earlier MCP builds cached individual calls. Remove both tables on
+        // upgrade; MCP now aggregates in memory and has no persistent cache.
+        // secure_delete overwrites deleted SQLite cells; checkpoint also tries
+        // to retire old WAL frames. Filesystem snapshots/backups are outside
+        // SQLite's control, and a concurrent reader can defer WAL truncation.
+        let legacy_mcp: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('mcp_calls','mcp_sessions'))",
+            [], |r| r.get(0),
+        ).map_err(|e| e.to_string())?;
+        if legacy_mcp {
+            conn.execute_batch(
+                "PRAGMA secure_delete=ON;
+                 BEGIN IMMEDIATE;
+                 INSERT OR REPLACE INTO config VALUES ('mcp_privacy_cleanup_pending', 'true');
+                 DROP TABLE IF EXISTS mcp_calls;
+                 DROP TABLE IF EXISTS mcp_sessions;
+                 COMMIT;",
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let cleanup_pending: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM config WHERE key='mcp_privacy_cleanup_pending')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if cleanup_pending {
+            let busy: i64 = conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            // Keep the marker and retry at next open if another reader holds
+            // the old WAL snapshot. Never report that truncation succeeded then.
+            if busy == 0 {
+                conn.execute(
+                    "DELETE FROM config WHERE key='mcp_privacy_cleanup_pending'",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
         Ok(Self { conn })
     }
     pub fn save_trajectory(&mut self, t: &Trajectory, identity: &str) -> Result<(), String> {
@@ -799,6 +840,53 @@ mod tests {
                 .unwrap(),
             99
         );
+    }
+    #[test]
+    fn legacy_mcp_details_are_removed_without_touching_other_data() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        store.set("unrelated", &"keep-me").unwrap();
+        // Simulate an earlier build, including details already in the main DB.
+        store.conn.execute_batch(
+            "CREATE TABLE mcp_sessions (session_id TEXT PRIMARY KEY, identity TEXT, parsed_at INTEGER);
+             CREATE TABLE mcp_calls (session_id TEXT, call_id TEXT, start_ms INTEGER);
+             INSERT INTO mcp_sessions VALUES ('private-session-marker', 'private-fingerprint-marker', 123);
+             INSERT INTO mcp_calls VALUES ('private-session-marker', 'private-call-marker', 456);
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        ).unwrap();
+        // Also leave old detail frames in the WAL while the first connection is open.
+        store.conn.execute_batch(
+            "INSERT INTO mcp_calls VALUES ('private-session-marker', 'private-wal-marker', 789);",
+        ).unwrap();
+        let migrated = Store::open(temp.path()).unwrap();
+        assert_eq!(
+            migrated.get::<String>("unrelated").as_deref(),
+            Some("keep-me")
+        );
+        let count: i64 = migrated
+            .conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name IN ('mcp_calls','mcp_sessions')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+        for name in ["agentlens.sqlite", "agentlens.sqlite-wal"] {
+            let bytes = fs::read(temp.path().join(name)).unwrap_or_default();
+            for marker in [
+                "private-session-marker",
+                "private-fingerprint-marker",
+                "private-call-marker",
+                "private-wal-marker",
+            ] {
+                assert!(!bytes.windows(marker.len()).any(|w| w == marker.as_bytes()));
+            }
+        }
+        drop(migrated);
+        drop(store);
+        let reopened = Store::open(temp.path()).unwrap();
+        assert!(reopened.conn.prepare("SELECT * FROM mcp_calls").is_err());
     }
 }
 
