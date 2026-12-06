@@ -21,6 +21,7 @@ import {
   PanelLeft,
   Pause,
   Play,
+  Plug,
   Plus,
   RefreshCw,
   Search,
@@ -83,6 +84,7 @@ const navigation = [
   { page: "Agents" as Page, icon: Layers3 },
   { page: "Storage" as Page, icon: HardDrive },
   { page: "Sessions" as Page, icon: Terminal },
+  { page: "MCP" as Page, icon: Plug },
   { page: "Processes" as Page, icon: Cpu },
 ];
 const utilities = [
