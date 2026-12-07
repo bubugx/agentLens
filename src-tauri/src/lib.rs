@@ -4,11 +4,13 @@ mod process_analysis;
 mod resources;
 use adoption::*;
 mod collector;
+mod devin;
 mod inventory;
 mod mcp;
 mod model;
 use inventory::*;
 mod store;
+mod usage;
 use collector::*;
 use model::*;
 use notify::Watcher;
@@ -48,6 +50,9 @@ struct Core {
     settings: Settings,
     ignored_roots: HashSet<String>,
     data_path: PathBuf,
+    db_sessions: HashMap<String, usize>,
+    tokens: HashMap<String, TokenStats>,
+    token_baseline: HashMap<String, u64>,
 }
 impl Core {
     fn collect_processes(&mut self, previous: &[ProcessEntry]) -> Vec<ProcessEntry> {
@@ -230,6 +235,7 @@ fn blank(
         files: vec![],
         file_count: 0,
         sessions: vec![],
+        project_tokens: vec![],
         processes: vec![],
         history,
         activity,
@@ -266,7 +272,11 @@ impl Engine {
         let history = store.history();
         let activity = store.activity();
         let baseline = store.get("baseline").unwrap_or_default();
+        let token_baseline = store.get("token_baseline").unwrap_or_default();
+        let usage_rows = store.session_usage()?;
+        let tokens = usage::totals(usage_rows.iter());
         let mut snapshot = blank(settings.clone(), roots.clone(), history, activity);
+        snapshot.project_tokens = usage::projects(usage_rows.iter());
         snapshot.agent_definitions = definitions(&custom_agents);
         snapshot.scan_progress.initial = initial;
         if store.interrupted() {
@@ -289,6 +299,9 @@ impl Engine {
                 settings,
                 ignored_roots,
                 data_path: path.to_path_buf(),
+                db_sessions: HashMap::new(),
+                tokens,
+                token_baseline,
             })),
             view: Arc::new(RwLock::new(snapshot)),
             mcp_read: Arc::default(),
@@ -373,7 +386,8 @@ impl Engine {
                 let procs: Vec<_> = view.processes.iter().filter(|p| p.agent == *id).collect();
                 let storage = files.iter().map(|f| f.size).sum();
                 let file_count = files.len();
-                let session_count = files.iter().filter(|f| f.session_id.is_some()).count();
+                let session_count = files.iter().filter(|f| f.session_id.is_some()).count()
+                    + core.db_sessions.get(id).copied().unwrap_or(0);
                 let reclaimable = files
                     .iter()
                     .filter(|f| f.eligible && procs.is_empty())
@@ -385,6 +399,17 @@ impl Engine {
                 } else {
                     storage
                 };
+                let mut tokens = core.tokens.get(id).cloned().unwrap_or_default();
+                tokens.supported |= usage::supported(id);
+                let token_baseline = if view.scanned_at > 0 {
+                    *core
+                        .token_baseline
+                        .entry(id.to_string())
+                        .or_insert(tokens.total)
+                } else {
+                    tokens.total
+                };
+                tokens.growth = tokens.total.saturating_sub(token_baseline);
                 AgentSummary {
                     id: id.to_string(),
                     name: name.to_string(),
@@ -397,6 +422,7 @@ impl Engine {
                     reclaimable,
                     growth: storage as i64 - baseline as i64,
                     installed: view.roots.iter().any(|r| r.agent == *id) || !procs.is_empty(),
+                    tokens,
                 }
             })
             .collect();
@@ -588,10 +614,18 @@ impl Engine {
                 file.reason = "Agent is running; close it before reviewing its files".into();
             }
         }
-        progress.update(true, |p| p.phase = "saving".into());
         // A separate SQLite connection lets resource sampling continue while the
         // complete file inventory is committed atomically for paginated inspection.
         let mut inventory_store = Store::open(&data_path)?;
+        // Usage progress is valid on its own: rows are saved even if the scan is cancelled.
+        let mut usage_rows: HashMap<_, _> = inventory_store
+            .session_usage()?
+            .into_iter()
+            .map(|r| (r.key.clone(), r))
+            .collect();
+        let changed = usage::refresh(&mut usage_rows, &mut result.sessions, now(), &cancelled);
+        inventory_store.save_session_usage(&changed)?;
+        progress.update(true, |p| p.phase = "saving".into());
         let committed =
             inventory_store.replace_inventory_checked(&result.files, &roots, &cancelled)?;
         if !committed {
@@ -625,7 +659,10 @@ impl Engine {
         }
         if count > 0 {
             core.baseline.clear();
+            core.token_baseline.clear();
         }
+        core.tokens = usage::totals(usage_rows.values());
+        view.project_tokens = usage::projects(usage_rows.values());
         if !scope_changed && !core.files.is_empty() && view.scan_complete && result.complete {
             for definition in definitions(&core.custom_agents)
                 .into_iter()
@@ -706,6 +743,7 @@ impl Engine {
             .map(|f| (f.id.clone(), f))
             .collect();
         core.stable = stable;
+        core.db_sessions = devin::session_counts();
         if view.scan_complete {
             for definition in definitions(&core.custom_agents)
                 .into_iter()
@@ -719,8 +757,13 @@ impl Engine {
                     .map(|f| f.size)
                     .sum::<u64>();
                 core.baseline.entry(agent.to_string()).or_insert(storage);
+                let tokens = core.tokens.get(agent).map_or(0, |t| t.total);
+                core.token_baseline
+                    .entry(agent.to_string())
+                    .or_insert(tokens);
             }
             core.store.set("baseline", &core.baseline)?;
+            core.store.set("token_baseline", &core.token_baseline)?;
         }
         core.plans.clear();
         let disks = Disks::new_with_refreshed_list();
@@ -812,6 +855,7 @@ impl Engine {
         core.stable.clear();
         core.plans.clear();
         core.baseline.remove(id);
+        core.token_baseline.remove(id);
         let mut view = self.view.write().unwrap();
         view.processes.retain(|p| p.agent != id);
         view.files.retain(|f| f.agent != id);
@@ -1838,6 +1882,8 @@ pub fn probe(path: &Path) -> Result<serde_json::Value, String> {
         "roots": snapshot.roots.len(),
         "processes": snapshot.processes.len(),
         "sessions": snapshot.sessions.len(),
+        "tokenSessions": snapshot.sessions.iter().filter(|s| s.tokens.is_some()).count(),
+        "projectTokens": snapshot.project_tokens,
         "systemMemory": snapshot.total_memory,
         "usedMemory": snapshot.used_memory,
         "scanComplete": snapshot.scan_complete,
@@ -2041,6 +2087,63 @@ mod inventory_engine_tests {
                 .count,
             1
         );
+    }
+    #[test]
+    fn token_usage_accumulates_per_agent_session_and_project_from_baseline() {
+        let directory = tempfile::tempdir().unwrap();
+        let codex = directory.path().join("codex");
+        let rollout = codex.join("sessions/rollout-1.jsonl");
+        fs::create_dir_all(rollout.parent().unwrap()).unwrap();
+        let line = |input: u64, output: u64| {
+            format!(
+                r#"{{"type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":{input},"cached_input_tokens":10,"output_tokens":{output}}}}}}}}}"#
+            ) + "\n"
+        };
+        fs::write(
+            &rollout,
+            r#"{"type":"session_meta","payload":{"id":"s1","cwd":"/repo"}}"#.to_string()
+                + "\n"
+                + &line(110, 5),
+        )
+        .unwrap();
+        let data = directory.path().join("data");
+        let engine = Engine::new(&data).unwrap();
+        {
+            let mut core = engine.core.lock().unwrap();
+            core.store.set("full_discovery_version", &1u32).unwrap();
+            core.settings.auto_discover = false;
+            core.roots = vec![Root {
+                id: "codex".into(),
+                path: codex.to_string_lossy().into_owned(),
+                label: "Codex storage".into(),
+                agent: "codex".into(),
+                custom: false,
+                source: "global".into(),
+            }];
+        }
+        engine.full_scan.store(false, Ordering::Relaxed);
+        engine.run_inventory(true, &|_| {}).unwrap();
+        let snapshot = engine.sample().unwrap();
+        let agent = |s: &Snapshot, id: &str| s.agents.iter().find(|a| a.id == id).cloned().unwrap();
+        let tokens = agent(&snapshot, "codex").tokens;
+        assert!(tokens.supported);
+        assert_eq!((tokens.total, tokens.growth, tokens.sessions), (115, 0, 1));
+        assert_eq!(tokens.usage.cache_read, 10);
+        assert!(!agent(&snapshot, "gemini").tokens.supported);
+        assert_eq!(snapshot.sessions[0].tokens.unwrap().total(), 115);
+        assert_eq!(snapshot.project_tokens[0].project, "/repo");
+        let mut file = fs::OpenOptions::new().append(true).open(&rollout).unwrap();
+        std::io::Write::write_all(&mut file, line(210, 15).as_bytes()).unwrap();
+        drop(file);
+        engine.run_inventory(true, &|_| {}).unwrap();
+        let tokens = agent(&engine.sample().unwrap(), "codex").tokens;
+        assert_eq!((tokens.total, tokens.growth), (225, 110));
+        drop(engine);
+        // Totals and baseline survive restart without re-reading session files.
+        let engine = Engine::new(&data).unwrap();
+        engine.view.write().unwrap().scanned_at = now();
+        let tokens = agent(&engine.sample().unwrap(), "codex").tokens;
+        assert_eq!((tokens.total, tokens.growth), (225, 110));
     }
 }
 

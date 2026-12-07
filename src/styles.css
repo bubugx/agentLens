@@ -2210,6 +2210,20 @@ tbody tr:last-child > td {
 .detail-metrics span {
   font-size: 10px;
 }
+.token-breakdown {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 14px;
+  margin: 0 0 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.token-breakdown strong {
+  font-size: 18px;
+  font-weight: 500;
+  color: var(--secondary);
+}
 .detail-metrics strong {
   width: 100%;
   display: block;

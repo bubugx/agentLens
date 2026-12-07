@@ -1,6 +1,10 @@
-use crate::{collector::now, model::*};
-use rusqlite::{params, Connection};
-use std::{collections::HashSet, fs, path::Path};
+use crate::{collector::now, model::*, usage};
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::Path,
+};
 pub struct Store {
     conn: Connection,
 }
@@ -120,7 +124,168 @@ impl Store {
                 .map_err(|e| e.to_string())?;
             }
         }
-        Ok(Self { conn })
+        // Aggregate token counters only: no message content is ever stored.
+        conn.execute_batch(
+            r#"
+                CREATE TABLE IF NOT EXISTS session_usage (
+                    key TEXT PRIMARY KEY,
+                    path TEXT NOT NULL,
+                    agent TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    identity TEXT NOT NULL,
+                    byte_offset INTEGER NOT NULL,
+                    input INTEGER NOT NULL,
+                    output INTEGER NOT NULL,
+                    cache_read INTEGER NOT NULL,
+                    cache_write INTEGER NOT NULL,
+                    last_key INTEGER NOT NULL,
+                    last_input INTEGER NOT NULL,
+                    last_output INTEGER NOT NULL,
+                    last_cache_read INTEGER NOT NULL,
+                    last_cache_write INTEGER NOT NULL,
+                    updated INTEGER NOT NULL
+                );
+            "#,
+        )
+        .map_err(|e| e.to_string())?;
+        let store = Self { conn };
+        store.migrate_session_usage_owners()?;
+        Ok(store)
+    }
+    fn migrate_session_usage_owners(&self) -> Result<(), String> {
+        if self.get::<u32>("session_usage_owner_version") == Some(1) {
+            return Ok(());
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        // Another process may have completed the migration while we waited.
+        if self.get::<u32>("session_usage_owner_version") == Some(1) {
+            return Ok(());
+        }
+        let mut rows: HashMap<String, usage::SessionUsage> = HashMap::new();
+        let mut baseline: HashMap<String, u64> = self.get("token_baseline").unwrap_or_default();
+        let mut corrected = false;
+        for mut row in self.session_usage()? {
+            if let Some(format) = usage::format(&row.agent, Path::new(&row.path)) {
+                let agent = format.agent();
+                if row.agent != agent {
+                    baseline.remove(&row.agent);
+                    baseline.remove(agent);
+                    // A known but different owner selected the wrong parser and offset.
+                    if usage::supported(&row.agent) {
+                        row.state = usage::UsageState::default();
+                    }
+                    row.agent = agent.into();
+                    row.key = usage::key(agent, Path::new(&row.path));
+                    corrected = true;
+                }
+            }
+            // Copies can converge on one key. Keep the newest valid parse, never sum them.
+            let priority = |r: &usage::SessionUsage| (!r.state.identity.is_empty(), r.updated);
+            if rows
+                .get(&row.key)
+                .is_none_or(|old| priority(&row) > priority(old))
+            {
+                rows.insert(row.key.clone(), row);
+            }
+        }
+        if corrected {
+            tx.execute("DELETE FROM session_usage", [])
+                .map_err(|e| e.to_string())?;
+            Self::write_session_usage(&tx, &rows.into_values().collect::<Vec<_>>())?;
+            tx.execute(
+                "INSERT OR REPLACE INTO config VALUES ('token_baseline', ?)",
+                [serde_json::to_string(&baseline).map_err(|e| e.to_string())?],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO config VALUES ('session_usage_owner_version', '1')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+    pub fn session_usage(&self) -> Result<Vec<crate::usage::SessionUsage>, String> {
+        let mut query = self
+            .conn
+            .prepare("SELECT * FROM session_usage")
+            .map_err(|e| e.to_string())?;
+        let usage = |r: &rusqlite::Row, i: usize| -> rusqlite::Result<TokenUsage> {
+            Ok(TokenUsage {
+                input: r.get(i)?,
+                output: r.get(i + 1)?,
+                cache_read: r.get(i + 2)?,
+                cache_write: r.get(i + 3)?,
+            })
+        };
+        let rows = query
+            .query_map([], |r| {
+                Ok(crate::usage::SessionUsage {
+                    key: r.get(0)?,
+                    path: r.get(1)?,
+                    agent: r.get(2)?,
+                    session_id: r.get(3)?,
+                    project: r.get(4)?,
+                    state: crate::usage::UsageState {
+                        identity: r.get(5)?,
+                        offset: r.get(6)?,
+                        usage: usage(r, 7)?,
+                        last_key: r.get::<_, i64>(11)? as u64,
+                        last: usage(r, 12)?,
+                    },
+                    updated: r.get(16)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+    pub fn save_session_usage(
+        &mut self,
+        rows: &[crate::usage::SessionUsage],
+    ) -> Result<(), String> {
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        Self::write_session_usage(&tx, rows)?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+    fn write_session_usage(
+        tx: &Transaction<'_>,
+        rows: &[usage::SessionUsage],
+    ) -> Result<(), String> {
+        {
+            let mut insert = tx
+                .prepare(
+                    "INSERT OR REPLACE INTO session_usage VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                )
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (s, u, l) = (&row.state, &row.state.usage, &row.state.last);
+                insert
+                    .execute(params![
+                        row.key,
+                        row.path,
+                        row.agent,
+                        row.session_id,
+                        row.project,
+                        s.identity,
+                        s.offset,
+                        u.input,
+                        u.output,
+                        u.cache_read,
+                        u.cache_write,
+                        s.last_key as i64,
+                        l.input,
+                        l.output,
+                        l.cache_read,
+                        l.cache_write,
+                        row.updated
+                    ])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
     }
     pub fn get<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
         self.conn
@@ -557,6 +722,167 @@ mod tests {
         assert!(points.len() <= 500);
         assert_eq!(points.last().unwrap().storage, 619);
         assert_eq!(points[points.len() - 6].storage, 614);
+    }
+    #[test]
+    fn session_usage_round_trips_without_content_columns() {
+        let temp = tempfile::tempdir().unwrap();
+        let row = crate::usage::SessionUsage {
+            key: "claude:a.jsonl".into(),
+            path: "/x/a.jsonl".into(),
+            agent: "claude".into(),
+            session_id: "a".into(),
+            project: "/repo".into(),
+            state: crate::usage::UsageState {
+                identity: "1:2:3".into(),
+                offset: 42,
+                usage: TokenUsage {
+                    input: 1,
+                    output: 2,
+                    cache_read: 3,
+                    cache_write: 4,
+                },
+                last_key: u64::MAX - 1,
+                last: TokenUsage {
+                    input: 5,
+                    ..Default::default()
+                },
+            },
+            updated: 9,
+        };
+        Store::open(temp.path())
+            .unwrap()
+            .save_session_usage(std::slice::from_ref(&row))
+            .unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        assert_eq!(store.session_usage().unwrap(), vec![row]);
+        let columns: Vec<String> = store
+            .conn
+            .prepare("SELECT name FROM pragma_table_info('session_usage')")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(!columns
+            .iter()
+            .any(|c| c.contains("data") || c.contains("content")));
+    }
+    #[test]
+    fn legacy_token_owners_migrate_without_duplicates_and_wrong_parsers_restart() {
+        use crate::usage::{self, SessionUsage, UsageState};
+        let temp = tempfile::tempdir().unwrap();
+        let claude_path = temp.path().join("repo/.claude/projects/a.jsonl");
+        let codex_path = temp.path().join("repo/.codex/sessions/rollout-b.jsonl");
+        fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
+        fs::write(&codex_path, "{\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":10}}}}\n").unwrap();
+        let row = |agent: &str, path: &Path, input: u64, updated: u64| SessionUsage {
+            key: usage::key(agent, path),
+            path: path.to_string_lossy().into(),
+            agent: agent.into(),
+            session_id: path.file_stem().unwrap().to_string_lossy().into(),
+            project: "/repo".into(),
+            state: UsageState {
+                identity: "saved-identity".into(),
+                usage: TokenUsage {
+                    input,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            updated,
+        };
+        let deleted = temp.path().join("repo/.claude/projects/deleted.jsonl");
+        let mut wrong_parser = row("claude", &codex_path, 0, 3);
+        wrong_parser.state = usage::update(&codex_path, usage::Format::Claude, None).unwrap();
+        let mut store = Store::open(temp.path()).unwrap();
+        store
+            .save_session_usage(&[
+                row("unknown", &claude_path, 7, 1),
+                row("claude", &claude_path, 11, 2),
+                row("unknown", &deleted, 9, 1),
+                wrong_parser,
+            ])
+            .unwrap();
+        let baseline = std::collections::HashMap::from([
+            ("unknown".to_string(), 16u64),
+            ("claude".to_string(), 11),
+            ("codex".to_string(), 0),
+            ("gemini".to_string(), 42),
+        ]);
+        store.set("token_baseline", &baseline).unwrap();
+        // Simulate a database written before the ownership migration existed.
+        store
+            .conn
+            .execute(
+                "DELETE FROM config WHERE key='session_usage_owner_version'",
+                [],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER reject_owner_migration BEFORE INSERT ON session_usage
+             WHEN NEW.agent='claude' BEGIN SELECT RAISE(ABORT, 'test migration failure'); END;",
+            )
+            .unwrap();
+        assert!(store.migrate_session_usage_owners().is_err());
+        assert_eq!(store.session_usage().unwrap().len(), 4);
+        assert_eq!(
+            store.get::<HashMap<String, u64>>("token_baseline"),
+            Some(baseline.clone())
+        );
+        assert_eq!(store.get::<u32>("session_usage_owner_version"), None);
+        store
+            .conn
+            .execute_batch("DROP TRIGGER reject_owner_migration")
+            .unwrap();
+        drop(store);
+
+        let mut store = Store::open(temp.path()).unwrap();
+        let mut rows: std::collections::HashMap<_, _> = store
+            .session_usage()
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.key.clone(), r))
+            .collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(usage::totals(rows.values())["claude"].total, 20);
+        assert!(!usage::totals(rows.values()).contains_key("unknown"));
+        assert_eq!(rows["codex:rollout-b.jsonl"].state, UsageState::default());
+        assert_eq!(
+            store.get::<std::collections::HashMap<String, u64>>("token_baseline"),
+            Some(std::collections::HashMap::from([(
+                "gemini".to_string(),
+                42
+            )]))
+        );
+
+        let mut sessions = vec![Session {
+            id: "b".into(),
+            agent: "claude".into(),
+            project: "/repo".into(),
+            path: codex_path.to_string_lossy().into(),
+            size: 0,
+            modified: 0,
+            confidence: "metadata".into(),
+            tokens: None,
+        }];
+        let changed = usage::refresh(&mut rows, &mut sessions, 4, &|| false);
+        store.save_session_usage(&changed).unwrap();
+        assert_eq!(sessions[0].agent, "codex");
+        assert_eq!(sessions[0].tokens.unwrap().total(), 10);
+        store.set("token_baseline", &baseline).unwrap();
+        drop(store);
+
+        let store = Store::open(temp.path()).unwrap();
+        let persisted = store.session_usage().unwrap();
+        assert_eq!(persisted.len(), 3);
+        assert_eq!(usage::totals(persisted.iter())["claude"].total, 20);
+        assert_eq!(usage::totals(persisted.iter())["codex"].total, 10);
+        assert_eq!(
+            store.get::<std::collections::HashMap<String, u64>>("token_baseline"),
+            Some(baseline)
+        );
     }
     #[test]
     fn newer_schema_is_preserved() {
