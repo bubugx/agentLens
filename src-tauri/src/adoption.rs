@@ -69,7 +69,7 @@ pub struct AdoptionPreview {
 }
 pub fn definitions(custom: &[AgentDefinition]) -> Vec<AgentDefinition> {
     let colors = [
-        "#cd8b70", "#528f80", "#8584b9", "#7aa4c5", "#c6aa6f", "#9b9ca1", "#8497a7",
+        "#cd8b70", "#528f80", "#8584b9", "#7aa4c5", "#c6aa6f", "#9b9ca1", "#6a8dff", "#8497a7",
     ];
     AGENTS
         .iter()

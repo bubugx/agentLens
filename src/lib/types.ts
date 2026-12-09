@@ -6,6 +6,7 @@ export type Page =
   | "Agents"
   | "Storage"
   | "Sessions"
+  | "Traces"
   | "MCP"
   | "Processes"
   | "Cleanup"
@@ -46,6 +47,25 @@ export interface Agent {
   reclaimable: number;
   growth: number;
   installed: boolean;
+  tokens?: TokenStats;
+}
+export interface TokenUsage {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+export interface TokenStats extends TokenUsage {
+  supported: boolean;
+  sessions: number;
+  total: number;
+  growth: number;
+}
+export interface ProjectUsage {
+  project: string;
+  agent: string;
+  sessions: number;
+  tokens: TokenUsage;
 }
 export interface Process {
   pid: number;
@@ -99,6 +119,67 @@ export interface Session {
   size: number;
   modified: number;
   confidence: string;
+  tokens?: TokenUsage | null;
+}
+export type TrajectoryKind = "session" | "turn" | "agent" | "tool" | "mcp";
+export interface TrajectoryNode {
+  id: string;
+  parentId: string | null;
+  seq: number;
+  kind: TrajectoryKind;
+  name: string;
+  agentLabel: string;
+  callId: string | null;
+  /** Unix milliseconds. */
+  start: number;
+  end: number | null;
+  duration: number;
+  inputLen: number;
+  inputHash: string;
+  outputLen: number;
+  status: "ok" | "error" | "aborted" | "unpaired" | "pending";
+  looping: boolean;
+}
+export interface TrajectoryEdge {
+  from: string;
+  to: string;
+  kind: "call" | "spawn" | "next";
+  gap: number;
+}
+export interface TrajectoryLoop {
+  name: string;
+  hash: string;
+  agentLabel: string;
+  count: number;
+  ids: string[];
+}
+export interface TrajectorySummary {
+  sessionId: string;
+  agent: string;
+  project: string;
+  path: string;
+  size: number;
+  modified: number;
+  parsed: boolean;
+  parentSessionId: string | null;
+  start: number;
+  end: number;
+  duration: number;
+  nodes: number;
+  tools: number;
+  subagents: number;
+  errors: number;
+  loops: number;
+  slowestId: string | null;
+  slowestName: string;
+  slowestDuration: number;
+  truncated: boolean;
+}
+export interface Trajectory {
+  summary: TrajectorySummary;
+  nodes: TrajectoryNode[];
+  edges: TrajectoryEdge[];
+  loops: TrajectoryLoop[];
 }
 export interface McpToolUsage {
   agent: string;
@@ -236,6 +317,7 @@ export interface Snapshot {
   files: FileEntry[];
   fileCount: number;
   sessions: Session[];
+  projectTokens?: ProjectUsage[];
   processes: Process[];
   history: HistoryPoint[];
   activity: Activity[];
@@ -293,12 +375,23 @@ export const AGENT_META: Record<
     symbol: "⌘",
   },
   aider: { name: "Aider", color: "#9b9ca1", light: "#ecedee", symbol: "a" },
+  devin: { name: "Devin", color: "#6a8dff", light: "#e8edff", symbol: "D" },
 });
 export function bytes(value: number, decimals = 1): string {
   if (!Number.isFinite(value)) return "—";
   if (value === 0) return "0 B";
   const unit = Math.max(0, Math.min(4, Math.floor(Math.log(Math.abs(value)) / Math.log(1000))));
   return `${(value / 1000 ** unit).toFixed(unit === 0 ? 0 : decimals)} ${["B", "KB", "MB", "GB", "TB"][unit]}`;
+}
+export function tokens(value: number): string {
+  if (!Number.isFinite(value)) return "—";
+  const unit = Math.max(0, Math.min(3, Math.floor(Math.log10(Math.max(1, value)) / 3)));
+  return unit === 0
+    ? `${value}`
+    : `${(value / 1000 ** unit).toFixed(1)}${["", "K", "M", "B"][unit]}`;
+}
+export function tokenTotal(usage?: TokenUsage | null): number | null {
+  return usage ? usage.input + usage.output + usage.cacheRead + usage.cacheWrite : null;
 }
 export function delta(value: number): string {
   return `${value >= 0 ? "+" : "−"}${bytes(Math.abs(value))}`;

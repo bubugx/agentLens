@@ -210,7 +210,10 @@ export function demoSnapshot(): Snapshot {
             "/Users/alex/Developer/portfolio",
             "/Users/alex/Developer/api-service",
           ][i % 3],
-          path: `/Users/alex/.${a.id}/sessions/session-${i + 1}.jsonl`,
+          path:
+            a.id === "claude"
+              ? `/Users/alex/.claude/projects/-Users-alex-Developer/${a.id}-session-${i + 1}.jsonl`
+              : `/Users/alex/.${a.id}/sessions/2026/11/rollout-${a.id}-session-${i + 1}.jsonl`,
           size: (48 + i * 34) * MB,
           modified: now - (i * 3600 + 120),
           confidence: i % 3 === 2 ? "directory" : "metadata",

@@ -7,6 +7,7 @@
 - 进程用途按子命令细分：`vite/next/nuxt build` 归为构建，`cargo test`、`go test` 归为测试，`cargo run` / `go run` 不再误判为构建；npm / pnpm / yarn / bun 按脚本名识别构建、测试与开发服务。watch 识别补充 `--watchAll`、构建工具 `-w`、nodemon / cargo-watch、Playwright `--ui` 与 vitest 默认监听模式，`--watch=false` 不再被当成 watch。
 - 已满足「建议清理」条件的空闲遗留构建 / 测试任务不再让所属 Agent 被视为运行中，避免其长期阻止该 Agent 的文件进入清理候选；其他进程（含复核中的遗留进程）保护不变。
 - 暂停、取消或部分目录无法读取的扫描不再清空未遍历文件的稳定观测记录，恢复后无需重新等待；会话元数据改为保留首个 cwd / 会话 ID（不再被会话中途 `cd` 覆盖），读取窗口从 16 条扩大到 64 条记录，64 KiB 上限不变。
+- 新增 Token 统计：流式解析 Claude Code `message.usage`（按消息 id 去重流式分块）与 Codex `token_count` 累计值，按文件指纹跳过未变文件、从上次完整行续读；结果写入 `session_usage` 表，只含数值计数。Agent 列表、Agent 详情与会话页显示总量、分类与监测基线以来的增量；Gemini CLI / OpenCode / Aider 等标注为不支持。会话文件被清理后，已统计的消耗仍计入总量。
 
 ## 0.1.2
 

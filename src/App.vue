@@ -31,11 +31,12 @@ import {
   Terminal,
   Trash2,
   TriangleAlert,
+  Workflow,
   X,
 } from "lucide-vue-next";
 import * as client from "./lib/client";
 import { listen } from "@tauri-apps/api/event";
-import { AGENT_META, bytes, compactPath, delta, syncAgentDefinitions } from "./lib/types";
+import { AGENT_META, bytes, compactPath, delta, syncAgentDefinitions, tokens } from "./lib/types";
 import type { ActionResult, CleanupPlan, Page, Process, Settings, Snapshot } from "./lib/types";
 import NotificationHost from "./components/NotificationHost.vue";
 import { message } from "./lib/notifications";
@@ -64,6 +65,7 @@ const data = shallowRef<Snapshot | null>(null),
   refreshing = ref(false),
   processesRefreshing = ref(false),
   agentDetail = ref<string | null>(null),
+  traceSession = ref<string | null>(null),
   plan = ref<CleanupPlan | null>(null),
   stopping = ref<Process | null>(null),
   batchStopping = shallowRef<Process[] | null>(null),
@@ -84,6 +86,7 @@ const navigation = [
   { page: "Agents" as Page, icon: Layers3 },
   { page: "Storage" as Page, icon: HardDrive },
   { page: "Sessions" as Page, icon: Terminal },
+  { page: "Traces" as Page, icon: Workflow },
   { page: "MCP" as Page, icon: Plug },
   { page: "Processes" as Page, icon: Cpu },
 ];
@@ -626,6 +629,7 @@ function search() {
             v-else
             :key="page"
             :processes-refreshing="processesRefreshing"
+            :trace-session="traceSession"
             :page="page"
             :data="data"
             :query="query"
@@ -634,6 +638,10 @@ function search() {
             @navigate="navigate"
             @agent="agentDetail = $event"
             @reveal="reveal"
+            @trace="
+              traceSession = $event;
+              navigate('Traces');
+            "
             @adopt="adoptOpen = true"
             @add="addProject"
             @stop="stopping = $event"
@@ -702,6 +710,29 @@ function search() {
           <strong>{{ agent.cpu.toFixed(1) }}%</strong>
         </div>
       </div>
+      <div class="mini-section-heading">
+        <h3>{{ t("Tokens") }}</h3>
+        <span v-if="agent.tokens?.supported">
+          +{{ tokens(agent.tokens.growth) }} {{ t("since baseline") }}
+        </span>
+      </div>
+      <p
+        v-if="agent.tokens?.supported"
+        class="token-breakdown tabular"
+      >
+        <strong>{{ tokens(agent.tokens.total) }}</strong>
+        <span>{{ t("Input") }} {{ tokens(agent.tokens.input) }}</span>
+        <span>{{ t("Output") }} {{ tokens(agent.tokens.output) }}</span>
+        <span>{{ t("Cache read") }} {{ tokens(agent.tokens.cacheRead) }}</span>
+        <span>{{ t("Cache write") }} {{ tokens(agent.tokens.cacheWrite) }}</span>
+        <span>{{ agent.tokens.sessions }} {{ t("sessions") }}</span>
+      </p>
+      <p
+        v-else
+        class="token-breakdown muted"
+      >
+        {{ t("Token usage not supported") }}
+      </p>
       <div class="mini-section-heading">
         <h3>{{ t("Largest observed files") }}</h3>
         <span>{{ delta(agent.growth) }} {{ t("since baseline") }}</span>

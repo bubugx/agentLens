@@ -42,6 +42,54 @@ pub struct AgentSummary {
     pub reclaimable: u64,
     pub growth: i64,
     pub installed: bool,
+    #[serde(default)]
+    pub tokens: TokenStats,
+}
+/// Token counts only; never message content.
+#[derive(Clone, Copy, Default, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenUsage {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+}
+impl TokenUsage {
+    pub fn total(&self) -> u64 {
+        self.input + self.output + self.cache_read + self.cache_write
+    }
+    pub fn add(&mut self, other: &Self) {
+        self.input += other.input;
+        self.output += other.output;
+        self.cache_read += other.cache_read;
+        self.cache_write += other.cache_write;
+    }
+    pub fn sub(&mut self, other: &Self) {
+        self.input = self.input.saturating_sub(other.input);
+        self.output = self.output.saturating_sub(other.output);
+        self.cache_read = self.cache_read.saturating_sub(other.cache_read);
+        self.cache_write = self.cache_write.saturating_sub(other.cache_write);
+    }
+}
+#[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenStats {
+    /// False when the agent's session format carries no parseable usage.
+    pub supported: bool,
+    pub sessions: usize,
+    #[serde(flatten)]
+    pub usage: TokenUsage,
+    pub total: u64,
+    /// Tokens observed since the monitoring baseline; history is never backfilled.
+    pub growth: u64,
+}
+#[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectUsage {
+    pub project: String,
+    pub agent: String,
+    pub sessions: usize,
+    pub tokens: TokenUsage,
 }
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -107,6 +155,8 @@ pub struct Session {
     pub size: u64,
     pub modified: u64,
     pub confidence: String,
+    #[serde(default)]
+    pub tokens: Option<TokenUsage>,
 }
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -298,6 +348,8 @@ pub struct Snapshot {
     pub files: Vec<FileEntry>,
     pub file_count: usize,
     pub sessions: Vec<Session>,
+    #[serde(default)]
+    pub project_tokens: Vec<ProjectUsage>,
     pub processes: Vec<ProcessEntry>,
     pub history: Vec<HistoryPoint>,
     pub activity: Vec<Activity>,
