@@ -1,4 +1,4 @@
-use crate::{collector::now, model::*, usage};
+use crate::{collector::now, model::*, trajectory::*, usage};
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use std::{
     collections::{HashMap, HashSet},
@@ -80,6 +80,48 @@ impl Store {
                     PRIMARY KEY(scope, scope_id, time)
                 );
                 CREATE INDEX IF NOT EXISTS resource_samples_time ON resource_samples(time);
+            "#,
+        )
+        .map_err(|e| e.to_string())?;
+        // Trajectories hold structure and timing only: no tool arguments or results.
+        conn.execute_batch(
+            r#"
+                CREATE TABLE IF NOT EXISTS trajectories (
+                    session_id TEXT PRIMARY KEY,
+                    identity TEXT NOT NULL,
+                    parsed_at INTEGER NOT NULL,
+                    summary TEXT NOT NULL,
+                    loops TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS trajectory_nodes (
+                    session_id TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    parent_id TEXT,
+                    seq INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    agent_label TEXT NOT NULL,
+                    call_id TEXT,
+                    start_ms INTEGER NOT NULL,
+                    end_ms INTEGER,
+                    duration_ms INTEGER NOT NULL,
+                    input_len INTEGER NOT NULL,
+                    input_hash TEXT NOT NULL,
+                    output_len INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    looping INTEGER NOT NULL,
+                    PRIMARY KEY(session_id, id)
+                );
+                CREATE INDEX IF NOT EXISTS trajectory_nodes_seq
+                    ON trajectory_nodes(session_id, seq);
+                CREATE TABLE IF NOT EXISTS trajectory_edges (
+                    session_id TEXT NOT NULL,
+                    from_id TEXT NOT NULL,
+                    to_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    gap_ms INTEGER NOT NULL,
+                    PRIMARY KEY(session_id, from_id, to_id, kind)
+                );
             "#,
         )
         .map_err(|e| e.to_string())?;
@@ -286,6 +328,178 @@ impl Store {
             }
         }
         Ok(())
+    }
+    pub fn save_trajectory(&mut self, t: &Trajectory, identity: &str) -> Result<(), String> {
+        let id = &t.summary.session_id;
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        for table in ["trajectory_nodes", "trajectory_edges"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE session_id=?"), [id])
+                .map_err(|e| e.to_string())?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO trajectories VALUES (?,?,?,?,?)",
+            params![
+                id,
+                identity,
+                now(),
+                serde_json::to_string(&t.summary).map_err(|e| e.to_string())?,
+                serde_json::to_string(&t.loops).map_err(|e| e.to_string())?
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        {
+            let mut insert = tx
+                .prepare(
+                    "INSERT OR REPLACE INTO trajectory_nodes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                )
+                .map_err(|e| e.to_string())?;
+            for n in &t.nodes {
+                insert
+                    .execute(params![
+                        id,
+                        n.id,
+                        n.parent_id,
+                        n.seq,
+                        n.kind,
+                        n.name,
+                        n.agent_label,
+                        n.call_id,
+                        n.start,
+                        n.end,
+                        n.duration,
+                        n.input_len,
+                        n.input_hash,
+                        n.output_len,
+                        n.status,
+                        n.looping
+                    ])
+                    .map_err(|e| e.to_string())?;
+            }
+            let mut insert = tx
+                .prepare("INSERT OR REPLACE INTO trajectory_edges VALUES (?,?,?,?,?)")
+                .map_err(|e| e.to_string())?;
+            for e in &t.edges {
+                insert
+                    .execute(params![id, e.from, e.to, e.kind, e.gap])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+    /// Returns the cached trajectory only when the session file identity still matches.
+    pub fn trajectory(
+        &self,
+        session_id: &str,
+        identity: &str,
+    ) -> Result<Option<Trajectory>, String> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT summary, loops FROM trajectories WHERE session_id=? AND identity=?",
+                [session_id, identity],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .ok();
+        let Some((summary, loops)) = row else {
+            return Ok(None);
+        };
+        let mut query = self
+            .conn
+            .prepare(
+                r#"
+                SELECT id, parent_id, seq, kind, name, agent_label, call_id, start_ms, end_ms,
+                    duration_ms, input_len, input_hash, output_len, status, looping
+                FROM trajectory_nodes WHERE session_id=? ORDER BY seq
+            "#,
+            )
+            .map_err(|e| e.to_string())?;
+        let nodes = query
+            .query_map([session_id], |r| {
+                Ok(TrajectoryNode {
+                    id: r.get(0)?,
+                    parent_id: r.get(1)?,
+                    seq: r.get(2)?,
+                    kind: r.get(3)?,
+                    name: r.get(4)?,
+                    agent_label: r.get(5)?,
+                    call_id: r.get(6)?,
+                    start: r.get(7)?,
+                    end: r.get(8)?,
+                    duration: r.get(9)?,
+                    input_len: r.get(10)?,
+                    input_hash: r.get(11)?,
+                    output_len: r.get(12)?,
+                    status: r.get(13)?,
+                    looping: r.get(14)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let mut query = self
+            .conn
+            .prepare(
+                "SELECT from_id, to_id, kind, gap_ms FROM trajectory_edges WHERE session_id=? ORDER BY rowid",
+            )
+            .map_err(|e| e.to_string())?;
+        let edges = query
+            .query_map([session_id], |r| {
+                Ok(TrajectoryEdge {
+                    from: r.get(0)?,
+                    to: r.get(1)?,
+                    kind: r.get(2)?,
+                    gap: r.get(3)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(Some(Trajectory {
+            summary: serde_json::from_str(&summary).map_err(|e| e.to_string())?,
+            nodes,
+            edges,
+            loops: serde_json::from_str(&loops).map_err(|e| e.to_string())?,
+        }))
+    }
+    /// Cached summaries keyed by session id, with the file identity they were parsed from.
+    pub fn trajectory_summaries(&self) -> HashMap<String, (String, TrajectorySummary)> {
+        let Ok(mut q) = self
+            .conn
+            .prepare("SELECT session_id, identity, summary FROM trajectories")
+        else {
+            return HashMap::new();
+        };
+        let Ok(rows) = q.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) else {
+            return HashMap::new();
+        };
+        rows.flatten()
+            .filter_map(|(id, identity, s)| Some((id, (identity, serde_json::from_str(&s).ok()?))))
+            .collect()
+    }
+    /// Drops cached trajectories whose sessions are no longer observed.
+    pub fn prune_trajectories(&mut self, keep: &HashSet<String>) -> Result<(), String> {
+        let stale: Vec<String> = self
+            .trajectory_summaries()
+            .into_keys()
+            .filter(|id| !keep.contains(id))
+            .collect();
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        for id in &stale {
+            for table in ["trajectories", "trajectory_nodes", "trajectory_edges"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE session_id=?"), [id])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())
     }
     pub fn get<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
         self.conn
@@ -722,6 +936,56 @@ mod tests {
         assert!(points.len() <= 500);
         assert_eq!(points.last().unwrap().storage, 619);
         assert_eq!(points[points.len() - 6].storage, 614);
+    }
+    #[test]
+    fn trajectories_round_trip_by_identity_and_prune() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(temp.path()).unwrap();
+        let node = |id: &str, parent: Option<&str>| TrajectoryNode {
+            id: id.into(),
+            parent_id: parent.map(Into::into),
+            seq: if parent.is_some() { 1 } else { 0 },
+            kind: if parent.is_some() { "tool" } else { "session" }.into(),
+            name: "Bash".into(),
+            agent_label: "main".into(),
+            call_id: parent.map(|_| id.into()),
+            start: 1_000,
+            end: Some(3_000),
+            duration: 2_000,
+            input_len: 12,
+            input_hash: "00ff".into(),
+            output_len: 40,
+            status: "ok".into(),
+            looping: true,
+        };
+        let t = Trajectory {
+            summary: TrajectorySummary {
+                session_id: "s1".into(),
+                parsed: true,
+                nodes: 2,
+                ..Default::default()
+            },
+            nodes: vec![node("session", None), node("c1", Some("session"))],
+            edges: vec![TrajectoryEdge {
+                from: "session".into(),
+                to: "c1".into(),
+                kind: "call".into(),
+                gap: 0,
+            }],
+            loops: vec![],
+        };
+        store.save_trajectory(&t, "id-1").unwrap();
+        store.save_trajectory(&t, "id-1").unwrap();
+        assert_eq!(store.trajectory("s1", "id-1").unwrap(), Some(t.clone()));
+        assert_eq!(store.trajectory("s1", "id-2").unwrap(), None);
+        assert_eq!(store.trajectory_summaries()["s1"].0, "id-1");
+        store.prune_trajectories(&HashSet::new()).unwrap();
+        assert!(store.trajectory_summaries().is_empty());
+        let rows: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM trajectory_nodes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
     }
     #[test]
     fn session_usage_round_trips_without_content_columns() {

@@ -6,6 +6,7 @@ export type Page =
   | "Agents"
   | "Storage"
   | "Sessions"
+  | "Traces"
   | "MCP"
   | "Processes"
   | "Cleanup"
@@ -119,6 +120,66 @@ export interface Session {
   modified: number;
   confidence: string;
   tokens?: TokenUsage | null;
+}
+export type TrajectoryKind = "session" | "turn" | "agent" | "tool" | "mcp";
+export interface TrajectoryNode {
+  id: string;
+  parentId: string | null;
+  seq: number;
+  kind: TrajectoryKind;
+  name: string;
+  agentLabel: string;
+  callId: string | null;
+  /** Unix milliseconds. */
+  start: number;
+  end: number | null;
+  duration: number;
+  inputLen: number;
+  inputHash: string;
+  outputLen: number;
+  status: "ok" | "error" | "aborted" | "unpaired" | "pending";
+  looping: boolean;
+}
+export interface TrajectoryEdge {
+  from: string;
+  to: string;
+  kind: "call" | "spawn" | "next";
+  gap: number;
+}
+export interface TrajectoryLoop {
+  name: string;
+  hash: string;
+  agentLabel: string;
+  count: number;
+  ids: string[];
+}
+export interface TrajectorySummary {
+  sessionId: string;
+  agent: string;
+  project: string;
+  path: string;
+  size: number;
+  modified: number;
+  parsed: boolean;
+  parentSessionId: string | null;
+  start: number;
+  end: number;
+  duration: number;
+  nodes: number;
+  tools: number;
+  subagents: number;
+  errors: number;
+  loops: number;
+  slowestId: string | null;
+  slowestName: string;
+  slowestDuration: number;
+  truncated: boolean;
+}
+export interface Trajectory {
+  summary: TrajectorySummary;
+  nodes: TrajectoryNode[];
+  edges: TrajectoryEdge[];
+  loops: TrajectoryLoop[];
 }
 export interface McpToolUsage {
   agent: string;

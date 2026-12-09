@@ -31,6 +31,7 @@ import {
   Terminal,
   Trash2,
   TriangleAlert,
+  Workflow,
   X,
 } from "lucide-vue-next";
 import * as client from "./lib/client";
@@ -64,6 +65,7 @@ const data = shallowRef<Snapshot | null>(null),
   refreshing = ref(false),
   processesRefreshing = ref(false),
   agentDetail = ref<string | null>(null),
+  traceSession = ref<string | null>(null),
   plan = ref<CleanupPlan | null>(null),
   stopping = ref<Process | null>(null),
   batchStopping = shallowRef<Process[] | null>(null),
@@ -84,6 +86,7 @@ const navigation = [
   { page: "Agents" as Page, icon: Layers3 },
   { page: "Storage" as Page, icon: HardDrive },
   { page: "Sessions" as Page, icon: Terminal },
+  { page: "Traces" as Page, icon: Workflow },
   { page: "MCP" as Page, icon: Plug },
   { page: "Processes" as Page, icon: Cpu },
 ];
@@ -626,6 +629,7 @@ function search() {
             v-else
             :key="page"
             :processes-refreshing="processesRefreshing"
+            :trace-session="traceSession"
             :page="page"
             :data="data"
             :query="query"
@@ -634,6 +638,10 @@ function search() {
             @navigate="navigate"
             @agent="agentDetail = $event"
             @reveal="reveal"
+            @trace="
+              traceSession = $event;
+              navigate('Traces');
+            "
             @adopt="adoptOpen = true"
             @add="addProject"
             @stop="stopping = $event"
