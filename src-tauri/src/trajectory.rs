@@ -1085,6 +1085,7 @@ mod tests {
             size: 1,
             modified: 1,
             confidence: "metadata".into(),
+            tokens: None,
         }
     }
     fn at(s: u32) -> String {
@@ -1101,6 +1102,7 @@ mod tests {
             size: 0,
             modified: 0,
             confidence: String::new(),
+            tokens: None,
         };
         for (agent, path, expected) in [
             (
@@ -1421,6 +1423,7 @@ mod ponytail_regressions {
             size: 1,
             modified: 1,
             confidence: "metadata".into(),
+            tokens: None,
         };
         let t = parse(&s, d.path()).unwrap();
         assert!(!t.nodes.iter().any(|n| n.id == "outside-call"));
