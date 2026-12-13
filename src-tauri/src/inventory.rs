@@ -316,6 +316,9 @@ pub fn scan_parallel(
         warnings: Vec::new(),
         complete: !progress.cancelled(),
     };
+    for observations in observations.into_inner().unwrap() {
+        stable.extend(observations);
+    }
     let mut pieces = results.into_inner().unwrap();
     pieces.sort_by_key(|(index, _, _)| *index);
     let mut counted = HashSet::new();

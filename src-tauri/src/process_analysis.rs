@@ -111,6 +111,14 @@ pub fn observe(p: &mut ProcessEntry, prior: Option<&ProcessEntry>, time: u64) {
     }
 }
 
+pub fn running_agents(processes: &[ProcessEntry]) -> HashSet<String> {
+    processes
+        .iter()
+        .filter(|p| p.assessment.category != "suggested")
+        .map(|p| p.agent.clone())
+        .collect()
+}
+
 pub fn assess(processes: &mut [ProcessEntry], protected: &HashSet<u32>, time: u64) {
     for p in processes.iter_mut() {
         let idle = if p.observation.idle_since > 0 {
@@ -277,6 +285,20 @@ mod tests {
         assess(std::slice::from_mut(&mut p), &HashSet::new(), 1000);
         assert_eq!(p.assessment.category, "review");
         assert_eq!(p.assessment.reason, "check_task");
+    }
+    #[test]
+    fn only_idle_orphan_leftovers_stop_counting_as_a_running_agent() {
+        let mut leftover = candidate(1, None);
+        let mut service = candidate(2, None);
+        service.agent = "claude".into();
+        service.purpose = "mcp".into();
+        let mut ps = vec![leftover.clone(), service];
+        assess(&mut ps, &HashSet::new(), 1000);
+        assert_eq!(ps[0].assessment.category, "suggested");
+        assert_eq!(running_agents(&ps), HashSet::from(["claude".to_string()]));
+        leftover.cpu = 50.;
+        assess(std::slice::from_mut(&mut leftover), &HashSet::new(), 1000);
+        assert!(running_agents(&[leftover]).contains("codex"));
     }
     #[test]
     fn successful_zero_io_samples_establish_idle_but_failed_reads_reset_it() {
